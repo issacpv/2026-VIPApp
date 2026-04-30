@@ -1,0 +1,345 @@
+"""High-level Lattice class.
+
+A Lattice owns the point cloud, its triangulation, the shrink ratio, and
+the mode. It also owns the **rigid lattice rotation** and the **joint
+angle** as two distinct fields per SPEC §6.3 — these mean different
+things and must never be conflated:
+
+- ``rigid_rotation`` (SPEC §6.1) — orients the whole lattice in world
+  space. Applied at render time and at export time. Does **not** modify
+  ``points``.
+- ``joint_angle``   (SPEC §6.2) — internal kirigami DOF in radians.
+  Affects tile positions via the simulation (not yet implemented).
+- ``flipped``       — special-cased mirror; redundant-with-rotation
+  but stored separately so the UI can show a "flipped" indicator
+  without inspecting the quaternion.
+
+The class exposes:
+
+- ``regenerate()`` — re-roll points from scratch (using ``mode``,
+  ``n_points``, and the optional ``seed``); also (re)captures
+  ``points_original``.
+- ``regenerate_from_points(new_points)`` — keep the user's edits and
+  re-triangulate around them. Does NOT touch ``points_original``.
+- ``reset_to_original()`` — restore ``points`` to the snapshot taken
+  during the last ``regenerate()`` (or load).
+- ``world_transform()`` — 4×4 homogeneous matrix combining ``flipped``
+  and ``rigid_rotation``, applied around the lattice centroid (0.5,
+  0.5, 0.5). Joint angle is **not** part of this matrix (per SPEC §6.3).
+- ``transformed_points()`` — points after ``world_transform`` (used by
+  views and exports). Stored points are never modified.
+- ``to_stl()`` / ``to_obj()`` / ``to_scad()`` / ``to_kirigami()`` —
+  exporters that consume the current points + triangulation, with
+  ``world_transform`` applied to vertex positions per SPEC §9.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Iterable
+
+import numpy as np
+from scipy.spatial import Delaunay
+from scipy.spatial.transform import Rotation
+
+from . import geometry as _geom
+from . import tiles as _tiles
+from . import export as _export
+
+
+# Modes whose points live in 3D (n×3); everything else is 2D (n×2).
+_3D_MODES = (3, 6)
+
+# Lattice-space centroid that all rigid rotations / flips pivot around.
+_CENTROID = np.array([0.5, 0.5, 0.5])
+
+
+class Lattice:
+    def __init__(self, mode=1, n_points=5, ratio=0.35, nz_layers=2, seed=None,
+                 ngon_thickness: float | None = None,
+                 hub_size_factor: float | None = None,
+                 joint_sphere_radius: float | None = None,
+                 strut_radius: float | None = None):
+        self.mode      = mode
+        self.n_points  = n_points
+        self.ratio     = ratio
+        self.nz_layers = nz_layers
+        self.seed      = seed
+
+        # Shape parameters per SPEC §5.1's ``shape_params`` block.
+        self.ngon_thickness      = (_geom.NGON_THICKNESS      if ngon_thickness      is None else float(ngon_thickness))
+        self.hub_size_factor     = (_geom.HUB_SIZE_FACTOR     if hub_size_factor     is None else float(hub_size_factor))
+        self.joint_sphere_radius = (_geom.JOINT_SPHERE_RADIUS if joint_sphere_radius is None else float(joint_sphere_radius))
+        self.strut_radius        = (_geom.STRUT_RADIUS        if strut_radius        is None else float(strut_radius))
+
+        # ---- SPEC §6: rotation + joint state ----------------------------
+        # Two distinct concepts per §6.3 — kept in separate fields and
+        # never combined into a single value at any layer (package, GUI,
+        # preset).
+        self.rigid_rotation: Rotation = Rotation.identity()  # §6.1
+        self.joint_angle:    float    = 0.0                  # §6.2 (radians)
+        self.flipped:        bool     = False                # §6.1 special case
+
+        self.metadata: dict = {
+            "name":     "",
+            "created":  "",
+            "modified": "",
+            "notes":    "",
+        }
+
+        self.points: np.ndarray | None = None
+        self.tri = None
+        self.points_original: np.ndarray | None = None
+
+        self._strut_curves    = None
+        self._solid_triangles = None
+        self._joint_positions = None
+
+        self.regenerate()
+
+    # ==================================================================
+    # view_state — SPEC §5.1's serializable view block, derived from
+    # the §6 fields. Implemented as a property so a Stage 4 caller
+    # that does ``lat.view_state = {dict}`` still works (the setter
+    # parses the dict back into the real fields).
+    # ==================================================================
+
+    @property
+    def view_state(self) -> dict:
+        """SPEC §5.1 view_state, derived from the §6 fields each call."""
+        quat_xyzw = self.rigid_rotation.as_quat()  # scipy default: [x, y, z, w]
+        quat_wxyz = [float(quat_xyzw[3]), float(quat_xyzw[0]),
+                     float(quat_xyzw[1]), float(quat_xyzw[2])]
+        return {
+            "rigid_rotation_quat": quat_wxyz,
+            "flipped":             bool(self.flipped),
+            "joint_angle_deg":     math.degrees(float(self.joint_angle)),
+        }
+
+    @view_state.setter
+    def view_state(self, value: dict) -> None:
+        if not isinstance(value, dict):
+            raise TypeError("view_state must be a dict")
+        if "rigid_rotation_quat" in value:
+            wxyz = value["rigid_rotation_quat"]
+            xyzw = [float(wxyz[1]), float(wxyz[2]),
+                    float(wxyz[3]), float(wxyz[0])]
+            self.rigid_rotation = Rotation.from_quat(xyzw)
+        if "flipped" in value:
+            self.flipped = bool(value["flipped"])
+        if "joint_angle_deg" in value:
+            self.joint_angle = math.radians(float(value["joint_angle_deg"]))
+
+    # ==================================================================
+    # Internal helpers
+    # ==================================================================
+
+    def _clear_caches(self):
+        self._strut_curves    = None
+        self._solid_triangles = None
+        self._joint_positions = None
+
+    def _set_points_and_tri(self, points: np.ndarray, tri) -> None:
+        self.points   = points
+        self.tri      = tri
+        self.n_points = len(points)
+        self._clear_caches()
+
+    def _triangulate(self, points: np.ndarray):
+        if self.mode in (1, 2, 3):
+            return Delaunay(points)
+        if self.tri is not None and self.points is not None and len(points) == len(self.points):
+            return self.tri
+        return Delaunay(points)
+
+    # ==================================================================
+    # Re-roll / edit / reset
+    # ==================================================================
+
+    def regenerate(self):
+        if self.seed is not None:
+            np.random.seed(self.seed)
+        points, tri = _geom.generate_points(self.n_points, self.mode)
+        self._set_points_and_tri(points, tri)
+        self.points_original = points.copy()
+        return self
+
+    def regenerate_from_points(self, new_points: np.ndarray) -> None:
+        new_points = np.asarray(new_points, dtype=float)
+        expected_dim = 3 if self.mode in _3D_MODES else 2
+        if new_points.ndim != 2 or new_points.shape[1] != expected_dim:
+            raise ValueError(
+                f"regenerate_from_points: expected (N, {expected_dim}) array "
+                f"for mode {self.mode}, got shape {new_points.shape}"
+            )
+        new_tri = self._triangulate(new_points)
+        self._set_points_and_tri(new_points, new_tri)
+
+    def reset_to_original(self) -> None:
+        """Restore ``self.points`` to the cached ``points_original``.
+
+        ``points_original`` is rewritten by ``regenerate()`` and by the
+        preset loader (which sets it to the as-loaded points). After
+        loading a saved preset, "Reset to Original" returns to the
+        **as-loaded** state, not the as-randomly-generated state from a
+        previous session. ``points_original`` is intentionally not
+        stored in presets — it tracks the most recent regenerate/load
+        checkpoint.
+
+        Note: ``reset_to_original`` does not touch ``rigid_rotation``,
+        ``flipped``, or ``joint_angle`` — those are orientation /
+        simulation state, not point edits."""
+        if self.points_original is None:
+            return
+        original = self.points_original.copy()
+        new_tri = self._triangulate(original)
+        self._set_points_and_tri(original, new_tri)
+
+    # ==================================================================
+    # SPEC §6: world transform (rigid rotation + flip)
+    # ==================================================================
+
+    def world_transform(self, *,
+                         rigid_rotation: Rotation | None = None,
+                         flipped: bool | None = None) -> np.ndarray:
+        """4×4 homogeneous matrix combining ``flipped`` and
+        ``rigid_rotation`` around the lattice centroid (0.5, 0.5, 0.5).
+
+        Order per the SPEC §6 mandate: translate centroid to origin →
+        apply flip → apply rigid_rotation → translate back.
+
+        Joint angle is **not** included — per SPEC §6.3 it is a
+        separate concept that affects tile positions via the simulation,
+        not the rigid orientation.
+
+        Optional ``rigid_rotation`` / ``flipped`` overrides allow a
+        view to compute a live-preview transform during a drag without
+        mutating the lattice."""
+        rigid = self.rigid_rotation if rigid_rotation is None else rigid_rotation
+        flip  = self.flipped         if flipped        is None else flipped
+
+        # T(-c)
+        T_minus = np.eye(4)
+        T_minus[:3, 3] = -_CENTROID
+
+        # Flip = 180° about X when set; identity otherwise. SPEC §6.1
+        # specifies this exact representation.
+        if flip:
+            R_flip_3 = Rotation.from_euler("x", 180, degrees=True).as_matrix()
+        else:
+            R_flip_3 = np.eye(3)
+        R_flip = np.eye(4)
+        R_flip[:3, :3] = R_flip_3
+
+        # Rigid rotation
+        R_rigid = np.eye(4)
+        R_rigid[:3, :3] = rigid.as_matrix()
+
+        # T(+c)
+        T_plus = np.eye(4)
+        T_plus[:3, 3] = _CENTROID
+
+        return T_plus @ R_rigid @ R_flip @ T_minus
+
+    def has_nontrivial_transform(self) -> bool:
+        """True if ``world_transform()`` is *not* the identity matrix.
+        Used by the export path to short-circuit the transform when
+        nothing has actually been rotated — otherwise float drift would
+        break byte-identical export round-trips on identity rotation."""
+        if self.flipped:
+            return True
+        return float(self.rigid_rotation.magnitude()) > 1e-12
+
+    @staticmethod
+    def _apply_matrix(M: np.ndarray, points: np.ndarray) -> np.ndarray:
+        """Apply 4×4 ``M`` to a (N, D) point array (D ∈ {2, 3}). When
+        D=2 the points are lifted to z=0 for the transform and the
+        z-component is dropped on return."""
+        pts = np.asarray(points, dtype=float)
+        if pts.ndim != 2:
+            raise ValueError(f"_apply_matrix expects (N, D) array, got {pts.shape}")
+        n, d = pts.shape
+        if d == 2:
+            pts3 = np.hstack([pts, np.zeros((n, 1))])
+        elif d == 3:
+            pts3 = pts
+        else:
+            raise ValueError(f"_apply_matrix: unsupported point dim {d}")
+        homo = np.hstack([pts3, np.ones((n, 1))])
+        out  = (M @ homo.T).T[:, :3]
+        return out[:, :2] if d == 2 else out
+
+    def transformed_points(self) -> np.ndarray:
+        """``points`` after applying ``world_transform``. Same dim as
+        canonical points (Nx2 or Nx3). Stored points unchanged."""
+        return self._apply_matrix(self.world_transform(), self.points)
+
+    def _transform_collection(self, collection: Iterable, M: np.ndarray) -> list:
+        """Map ``_apply_matrix`` over an iterable of point arrays
+        (e.g. triangle list, strut curves, tile vertex arrays)."""
+        return [self._apply_matrix(M, np.asarray(item, dtype=float))
+                for item in collection]
+
+    # ==================================================================
+    # Export pipeline — applies world_transform per SPEC §9
+    # ==================================================================
+
+    def _ensure_export_geometry(self):
+        if self._strut_curves is None:
+            (self._strut_curves,
+             self._solid_triangles,
+             self._joint_positions) = _geom.collect_export_geometry(
+                self.points, self.tri, self.ratio, self.mode, self.nz_layers)
+
+    def build_export_triangles(self, **kwargs):
+        """Final triangle list including strut tubes + joint spheres."""
+        self._ensure_export_geometry()
+        return _geom.build_export_triangles(
+            self._strut_curves,
+            self._solid_triangles,
+            self._joint_positions,
+            **kwargs)
+
+    def to_stl(self, path, verbose=True, **build_kwargs):
+        triangles = self.build_export_triangles(verbose=verbose, **build_kwargs)
+        if self.has_nontrivial_transform():
+            triangles = self._transform_collection(triangles, self.world_transform())
+        _export.export_stl_direct(path, triangles, verbose=verbose)
+        return triangles
+
+    def to_obj(self, path, verbose=True, **build_kwargs):
+        triangles = self.build_export_triangles(verbose=verbose, **build_kwargs)
+        if self.has_nontrivial_transform():
+            triangles = self._transform_collection(triangles, self.world_transform())
+        _export.export_obj_direct(path, triangles, verbose=verbose)
+        return triangles
+
+    def to_scad(self, path, verbose=True, **build_kwargs):
+        self._ensure_export_geometry()
+        strut_curves = self._strut_curves
+        triangles = self.build_export_triangles(verbose=verbose, **build_kwargs)
+        if self.has_nontrivial_transform():
+            M = self.world_transform()
+            strut_curves = self._transform_collection(strut_curves, M)
+            triangles    = self._transform_collection(triangles, M)
+        _export.export_to_scad(path, strut_curves, triangles,
+                               mode=self.mode, n_points=self.n_points,
+                               ratio=self.ratio, verbose=verbose)
+        return triangles
+
+    def collect_kirigami(self):
+        tiles, source = _tiles.collect_kirigami_tiles(
+            self.points, self.tri, self.ratio, self.mode, self.nz_layers)
+        constraints = _tiles.build_kirigami_constraints(tiles, source)
+        return tiles, source, constraints
+
+    def to_kirigami(self, vertices_path, constraints_path, verbose=True):
+        """Kirigami export. Per SPEC §9, vertices are emitted in the
+        oriented frame; constraints are connectivity (tile/vertex
+        indices) so they're unaffected by rotation."""
+        tiles, source, constraints = self.collect_kirigami()
+        if self.has_nontrivial_transform():
+            tiles = self._transform_collection(tiles, self.world_transform())
+        _export.export_kirigami_vertices(vertices_path, tiles, verbose=verbose)
+        _export.export_kirigami_constraints(constraints_path, constraints, verbose=verbose)
+        return tiles, constraints
