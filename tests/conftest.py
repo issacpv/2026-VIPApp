@@ -44,8 +44,21 @@ def _flush_qt_state_between_tests():
     Windows + Python 3.14 + PyQt6 + pyvistaqt + offscreen — the suite
     started aborting mid-run. Walking ``topLevelWidgets()`` and
     ``deleteLater()``-ing whatever's left between tests keeps the
-    accumulated widget count bounded across the full suite."""
+    accumulated widget count bounded across the full suite.
+
+    Stage 6c added matplotlib FigureCanvases inside the
+    SimulationPanel. Even with parent-child Qt cleanup, pyplot's
+    global figure registry holds strong refs that survive the
+    parent's deletion, leaving FigureCanvas widgets queued for VTK's
+    atexit racer. Closing all pyplot figures here before the GC
+    settles avoids the late-stage abort that otherwise hits when
+    QTest.qWait is called downstream."""
     yield
+    try:
+        import matplotlib.pyplot as _plt
+        _plt.close("all")
+    except Exception:
+        pass
     try:
         from PyQt6.QtWidgets import QApplication
     except Exception:
@@ -70,7 +83,18 @@ def pytest_sessionfinish(session, exitstatus):
 
     Without this hook, every test passes but the interpreter aborts in
     VTK's atexit handler racing with Qt's. Flushing here ensures the
-    process exits cleanly with the exit status pytest computed."""
+    process exits cleanly with the exit status pytest computed.
+
+    Also closes any matplotlib figures Stage 6c may have left behind.
+    Pyplot's global figure registry holds strong refs to FigureCanvas
+    Qt widgets; if we don't close them explicitly, they outlive the
+    QApplication and the dtor races with the app's teardown path."""
+    try:
+        import matplotlib.pyplot as _plt
+        _plt.close("all")
+    except Exception:
+        pass
+
     try:
         from PyQt6.QtWidgets import QApplication
     except Exception:

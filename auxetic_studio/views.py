@@ -372,6 +372,15 @@ class View3D(QWidget):
         self._tmp_stl_path = os.path.join(
             tempfile.gettempdir(), "auxetic_studio_view3d.stl"
         )
+        # Cached lattice ref so ``clear_pose`` can fall back to the
+        # default ``Lattice.to_stl()`` rendering without the caller
+        # having to re-supply the lattice.
+        self._cached_lattice = None
+        # Test-friendly tap: record the most recent show_pose call
+        # arguments so a headless test can spy without monkeypatching.
+        self.last_show_pose_args: tuple | None = None
+        # State flag — True between show_pose and clear_pose.
+        self._pose_view_active = False
 
         if force_placeholder or not _PYVISTAQT_AVAILABLE:
             return
@@ -384,6 +393,9 @@ class View3D(QWidget):
             self.interactor = None
 
     def update_lattice(self, lattice):
+        # Cache for ``clear_pose`` fall-back, regardless of whether
+        # we're headless or not. Tests rely on the cache being set.
+        self._cached_lattice = lattice
         if self.interactor is None:
             return
         try:
@@ -441,6 +453,93 @@ class View3D(QWidget):
         except Exception:
             pass
 
+    # ------------------------------------------------------------------
+    # Pose-driven rendering (Stage 6c — simulation playback path)
+    # ------------------------------------------------------------------
+
+    def show_pose(self, tile_system, pose) -> None:
+        """Render the tile system's vertices transformed by ``pose``.
+
+        Used during simulation playback to show the lattice deformed
+        along the kirigami mode. ``tile_system.tiles`` is already in
+        world frame (per ``TileSystem.from_lattice``'s contract), so
+        we apply only the per-tile pose on top — no separate
+        world-transform user-transform.
+
+        ``last_show_pose_args`` is set to ``(tile_system, pose.copy())``
+        so headless tests can verify the call without monkeypatching."""
+        import numpy as _np
+        self._pose_view_active = True
+        self.last_show_pose_args = (tile_system, _np.asarray(pose, dtype=float).copy())
+        if self.interactor is None:
+            return
+
+        triangles = self._build_pose_mesh_triangles(tile_system, pose)
+        if not triangles:
+            return
+
+        try:
+            mesh = _triangles_to_polydata(triangles)
+        except Exception:
+            return
+
+        if self._mesh_actor is not None:
+            try:
+                self.interactor.remove_actor(self._mesh_actor)
+            except Exception:
+                pass
+            self._mesh_actor = None
+        try:
+            self._mesh_actor = self.interactor.add_mesh(
+                mesh, color="lightsteelblue", show_edges=False, smooth_shading=True,
+            )
+        except Exception:
+            self._mesh_actor = None
+
+    def clear_pose(self) -> None:
+        """Drop the simulation-playback mesh and re-render the cached
+        lattice via the default ``Lattice.to_stl`` path. Called by the
+        SimulationPanel when the simulation is invalidated."""
+        self._pose_view_active = False
+        self.last_show_pose_args = None
+        if self._cached_lattice is not None:
+            self.update_lattice(self._cached_lattice)
+
+    @staticmethod
+    def _build_pose_mesh_triangles(tile_system, pose):
+        """Apply ``pose`` to ``tile_system`` and return a flat list of
+        3-vertex triangles (each (3, 3) array). Tiles are triangulated
+        as fans from vertex 0; 2D tiles are lifted to z=0."""
+        import numpy as _np
+        from scipy.spatial.transform import Rotation as _R
+
+        dofs = 3 if tile_system.dimension == 2 else 6
+        triangles = []
+        for i, tile in enumerate(tile_system.tiles):
+            s = i * dofs
+            if tile_system.dimension == 2:
+                tx, ty, theta = float(pose[s]), float(pose[s + 1]), float(pose[s + 2])
+                c, sn = _np.cos(theta), _np.sin(theta)
+                R = _np.array([[c, -sn], [sn, c]])
+                world_2d = tile @ R.T + _np.array([tx, ty])
+                world_3d = _np.hstack([world_2d, _np.zeros((len(world_2d), 1))])
+            else:
+                t = pose[s:s + 3]
+                omega = pose[s + 3:s + 6]
+                if float(_np.linalg.norm(omega)) < 1e-12:
+                    R = _np.eye(3)
+                else:
+                    R = _R.from_rotvec(omega).as_matrix()
+                world_3d = tile @ R.T + t
+            n_verts = world_3d.shape[0]
+            if n_verts < 3:
+                continue
+            for j in range(1, n_verts - 1):
+                triangles.append(_np.array([
+                    world_3d[0], world_3d[j], world_3d[j + 1],
+                ]))
+        return triangles
+
     def close(self):
         if self.interactor is not None:
             try:
@@ -448,3 +547,19 @@ class View3D(QWidget):
             except Exception:
                 pass
         super().close()
+
+
+def _triangles_to_polydata(triangles):
+    """Stack a list of (3, 3) triangles into a pyvista PolyData."""
+    import numpy as _np
+    arr = _np.asarray(triangles, dtype=float)        # (n_tris, 3, 3)
+    n_tris = arr.shape[0]
+    points = arr.reshape(-1, 3)                       # (3 * n_tris, 3)
+    # PyVista face encoding: [n_verts, i0, i1, i2, n_verts, ...]
+    faces = _np.empty(n_tris * 4, dtype=_np.int64)
+    faces[0::4] = 3
+    indices = _np.arange(n_tris * 3, dtype=_np.int64).reshape(n_tris, 3)
+    faces[1::4] = indices[:, 0]
+    faces[2::4] = indices[:, 1]
+    faces[3::4] = indices[:, 2]
+    return pv.PolyData(points, faces)

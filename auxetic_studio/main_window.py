@@ -89,8 +89,13 @@ class MainWindow(QMainWindow):
         self._inspector_dock = dock
 
         # ---- simulation panel dock (right, below inspector) --------------
-        # SPEC §6.2 / §7 — currently hosts only the joint angle slider.
-        self.simulation_panel = SimulationPanel(self.lattice, self)
+        # SPEC §6.2 / §7 — Stage 6c ships the simulator runner UI.
+        # The panel holds a reference to View3D so it can drive
+        # ``show_pose`` directly during slider scrub/play, without
+        # MainWindow having to mediate every frame.
+        self.simulation_panel = SimulationPanel(
+            self.lattice, view_3d=self.view_3d, parent=self,
+        )
         self.simulation_panel.jointAngleChangeRequested.connect(
             self._on_joint_angle_change_requested
         )
@@ -305,7 +310,7 @@ class MainWindow(QMainWindow):
         # (Implementing the §4.3 confirmation dialog is out of scope here.)
         self.lattice.regenerate()
         self.undo_stack.clear()  # re-roll throws away edit history
-        self._refresh_state()
+        self._on_lattice_structurally_changed()
 
     def _refresh_state(self):
         """Refresh inspector + simulation panel + views + mode-gated
@@ -315,6 +320,20 @@ class MainWindow(QMainWindow):
         self.simulation_panel.refresh_from_lattice()
         self._update_edit_action_enabled()
         self._refresh_views()
+
+    def _on_lattice_structurally_changed(self):
+        """Like ``_refresh_state``, but also invalidates the simulation
+        panel. Used as the ``on_change`` callback for every command
+        EXCEPT ``JointAngleChangeCommand`` — the joint angle is the
+        simulator's parameter, not its input, so scrubbing the
+        slider/spinbox doesn't change the trajectory or metrics
+        and shouldn't force a rerun.
+
+        Per SPEC §7.7 / Stage 6c prompt: ``regenerate``, point edits,
+        rotation/flip, mode/ratio/nz_layers, and preset load all
+        invalidate; joint-angle changes don't."""
+        self._refresh_state()
+        self.simulation_panel.mark_outdated()
 
     # =====================================================================
     # Edit mode
@@ -369,7 +388,7 @@ class MainWindow(QMainWindow):
             )
             return
         cmd = DeletePointCommand(self.lattice, idx,
-                                  on_change=self._refresh_state)
+                                  on_change=self._on_lattice_structurally_changed)
         self.undo_stack.push(cmd)
         # The deleted index disappears from the array; clear selection.
         self.view_2d.selected_index = -1
@@ -384,7 +403,7 @@ class MainWindow(QMainWindow):
         are undoable."""
         cmd = ParameterChangeCommand(
             self.lattice, field, old_value, new_value,
-            on_change=self._refresh_state,
+            on_change=self._on_lattice_structurally_changed,
         )
         self.undo_stack.push(cmd)
 
@@ -392,12 +411,14 @@ class MainWindow(QMainWindow):
         """Drag-release in View2D: one undoable step per move (SPEC §4.2)."""
         cmd = MovePointCommand(
             self.lattice, idx, old_pos, new_pos,
-            on_change=self._refresh_state,
+            on_change=self._on_lattice_structurally_changed,
         )
         self.undo_stack.push(cmd)
 
     def _on_reset_to_original(self):
-        cmd = ResetToOriginalCommand(self.lattice, on_change=self._refresh_state)
+        cmd = ResetToOriginalCommand(
+            self.lattice, on_change=self._on_lattice_structurally_changed,
+        )
         self.undo_stack.push(cmd)
         self.statusBar().showMessage("Reset to original points")
 
@@ -408,14 +429,14 @@ class MainWindow(QMainWindow):
         rotation is undoable just like any other parameter change."""
         cmd = RotationChangeCommand(
             self.lattice, old_rotation, new_rotation,
-            on_change=self._refresh_state,
+            on_change=self._on_lattice_structurally_changed,
         )
         self.undo_stack.push(cmd)
 
     def _on_flip_change_requested(self, old_value, new_value):
         cmd = FlipCommand(
             self.lattice, old_value, new_value,
-            on_change=self._refresh_state,
+            on_change=self._on_lattice_structurally_changed,
         )
         self.undo_stack.push(cmd)
 
@@ -556,6 +577,16 @@ class MainWindow(QMainWindow):
         # pyvistaqt requires explicit close to release the VTK render window
         try:
             self.view_3d.close()
+        except Exception:
+            pass
+        # Stop the simulation panel's QTimer + close its matplotlib
+        # figure explicitly — Qt's deferred-deletion path is not
+        # synchronous enough to guarantee these are gone before the
+        # next test's QTest.qWait pumps the event loop. Without this,
+        # the play-animation test crashes when run after a few prior
+        # MainWindow lifecycles in the same process.
+        try:
+            self.simulation_panel.shutdown()
         except Exception:
             pass
         super().closeEvent(event)

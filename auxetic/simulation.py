@@ -56,7 +56,9 @@ class SimResult:
     """Result of ``Simulator.sweep_theta`` (SPEC §7.6).
 
     - ``theta_samples`` (radians, shape ``(n_steps,)``) — the sweep
-      parameter values, ``np.linspace(0, π, n_steps)``.
+      parameter values, ``np.linspace(-π/2, π/2, n_steps)``. Rest at
+      θ=0, compressed states at θ=±π/2 (SPEC §6.2 mathematical
+      parameterization).
     - ``poses`` (shape ``(n_steps, n_tiles * dofs_per_tile)``) — the
       projected pose at each step.
     - ``bbox_extents`` (shape ``(n_steps, dimension)``) — bounding-box
@@ -541,17 +543,38 @@ class Simulator:
                 f"perturbed_pose shape {x0.shape}; expected "
                 f"({self.n_tiles * self.dofs},)"
             )
-        # Short-circuit: if the initial guess already has a small
-        # residual (warm-started from a previous projection), skip
-        # straight to it. trf with the tight tolerances below would
-        # otherwise spend many iterations chasing the gradient toward
-        # zero from an already-near-converged starting point — which
-        # makes warm-starting *slower* than cold-starting in practice.
-        if float(np.linalg.norm(self.constraint_residual(x0))) < 1e-10:
-            return x0
+        # Fast path: a few explicit Gauss-Newton iterations with the
+        # min-norm step. From a warm-started initial guess the
+        # residual is small (~Δθ² off-manifold from manifold curvature)
+        # and a single step usually drives it below the threshold —
+        # without scipy's trust-region overhead, which on near-
+        # converged inputs spends many iterations chasing tight
+        # gradient tolerances. Falls through to ``trf`` if GN diverges
+        # or stalls.
+        x = x0.copy()
+        r = self.constraint_residual(x)
+        r_norm = float(np.linalg.norm(r))
+        if r_norm < 1e-9:
+            return x
+        for _ in range(5):
+            J = self.assemble_jacobian(x)
+            try:
+                delta, *_ = np.linalg.lstsq(J, -r, rcond=None)
+            except np.linalg.LinAlgError:
+                break
+            x_new = x + delta
+            r_new = self.constraint_residual(x_new)
+            r_new_norm = float(np.linalg.norm(r_new))
+            if r_new_norm < 1e-9:
+                return x_new
+            if r_new_norm > r_norm:
+                # Diverging: fall through to scipy's robust trf.
+                break
+            x, r, r_norm = x_new, r_new, r_new_norm
+
         result = least_squares(
             self.constraint_residual,
-            x0,
+            x,
             jac=self.assemble_jacobian,
             method="trf",
             xtol=1e-9,
@@ -590,8 +613,15 @@ class Simulator:
 
     def sweep_theta(self, n_steps: int = 181, *,
                      warm_start: bool = True) -> SimResult:
-        """Sweep θ ∈ [0, π] along the kirigami mode and project to the
-        manifold at each step.
+        """Sweep θ ∈ [-π/2, +π/2] along the kirigami mode and project
+        to the manifold at each step.
+
+        Per SPEC §6.2, the simulator works in the *mathematical*
+        joint-angle parameterization: rest at θ=0, the two compressed
+        states at θ=±π/2. The GUI's physical 0°-180° slider is mapped
+        to this range at the boundary (``θ_physical_deg =
+        degrees(θ_simulator) + 90``); the simulator never sees
+        physical degrees.
 
         SPEC §7.3 step 5–6: at each θ_i, compute ``pose = θ_i * mode``
         (linear extrapolation around the rest pose), project to the
@@ -600,13 +630,13 @@ class Simulator:
         warm-start initial guess for the next step's projection — this
         is what makes the inner loop fast (without it, every step
         starts from the linear extrapolation, which is increasingly
-        wrong as θ grows and the manifold curves away).
+        wrong as |θ| grows and the manifold curves away).
 
         ``warm_start=False`` disables warm-starting (every step
         projects from the cold linear extrapolation). Used by the
         ``test_warm_start_speeds_up_sweep`` test to compare timings."""
         n_pose = self.n_tiles * self.dofs
-        theta_samples = np.linspace(0.0, np.pi, n_steps, dtype=float)
+        theta_samples = np.linspace(-np.pi / 2.0, np.pi / 2.0, n_steps, dtype=float)
         poses        = np.zeros((n_steps, n_pose), dtype=float)
         bbox_extents = np.zeros((n_steps, self.dimension), dtype=float)
 
@@ -724,52 +754,28 @@ class Simulator:
     # ==================================================================
 
     def _displacement_direction_of_mode(self, mode: np.ndarray) -> np.ndarray:
-        """Direction along which the mode primarily produces motion,
-        unit-normalised. SPEC §7.5 takes the dot product of this
-        direction with the load axis as its locking metric.
+        """Direction along which the kirigami mode produces axial
+        motion of the structure as a whole, unit-normalised. SPEC §7.5
+        takes the dot product of this direction with the load axis as
+        its locking metric.
 
-        Primary definition (matches the prompt): the mean per-vertex
-        displacement direction when the rest pose is perturbed by the
-        mode. At rest, a vertex moves by ``δt + δθ·R(π/2)·v`` (2D) or
-        ``δt + δω × v`` (3D) — the linearisation of the rotation
-        around the world origin.
+        Computed as the bounding-box change direction under a small
+        perturbation along the mode at rest. Captures the physically
+        meaningful question — does the mode move the structure along
+        this axis? — directly.
 
-        Fallback for symmetric modes: the mean is identically zero for
-        any auxetic mechanism with ν = -1 (e.g. rotating squares),
-        because vertex displacements come in opposite-sign pairs that
-        cancel. SPEC §7.5 explicitly flags the dot-product metric as
-        ``TODO(physics)``; rather than report such systems as
-        "misaligned" when they clearly compress along the load axis,
-        we fall back to the bbox-change direction in that case. That
-        captures the physical intent — does the mode produce motion
-        along this axis? — without the symmetry pathology."""
-        total = np.zeros(self.dimension)
-        n_verts = 0
-        R90 = np.array([[0.0, -1.0], [1.0, 0.0]]) if self.dimension == 2 else None
-        for i, tile in enumerate(self.tile_system.tiles):
-            s = i * self.dofs
-            t_part = mode[s:s + self.dimension]
-            if self.dimension == 2:
-                m_theta = mode[s + 2]
-                for v in tile:
-                    total += t_part + m_theta * (R90 @ v)
-                    n_verts += 1
-            else:
-                m_omega = mode[s + 3:s + 6]
-                for v in tile:
-                    total += t_part + np.cross(m_omega, v)
-                    n_verts += 1
-        if n_verts > 0:
-            mean_disp = total / n_verts
-            norm = float(np.linalg.norm(mean_disp))
-            if norm > 1e-9:
-                return mean_disp / norm
-
-        # Symmetric mode: mean cancels. Fall back to bbox change.
+        Note: an earlier draft of this helper averaged the per-vertex
+        displacement vectors and used that as the direction. That
+        formulation cancels by construction for any symmetric auxetic
+        mode (vertex displacements come in equal-and-opposite pairs;
+        rotating squares is the canonical example), making every
+        well-formed auxetic appear locked. SPEC §7.5 documents this
+        dead end and prescribes the bbox-change definition used here.
+        """
         delta = 1e-4
-        rest_extent = self._bbox_extents(self.rest_pose())
-        perturbed   = self.rest_pose() + delta * mode
-        new_extent  = self._bbox_extents(perturbed)
+        rest_extent  = self._bbox_extents(self.rest_pose())
+        perturbed    = self.rest_pose() + delta * mode
+        new_extent   = self._bbox_extents(perturbed)
         delta_extent = new_extent - rest_extent
         norm = float(np.linalg.norm(delta_extent))
         if norm < 1e-12:
