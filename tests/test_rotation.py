@@ -148,18 +148,31 @@ def test_world_transform_rotates_around_centroid():
 # ---------------------------------------------------------------------------
 
 def test_joint_angle_storage_in_radians(main_window):
+    """Verify joint_angle is stored in radians, going through the
+    SPEC §6.2 slider-degrees↔simulator-radians conversion at the
+    panel boundary (degrees on the slider, radians in the field).
+
+    Stage 6c implemented the proper §6.2 mapping (slider 90° = rest =
+    0 rad, 0° = -π/2, 180° = +π/2). Earlier drafts in Stage 5 used a
+    direct degrees→radians mapping that pre-dated the §6.2
+    reconciliation; this test reads through the panel's own
+    conversion helpers so it stays robust to that history."""
+    from auxetic_studio.simulation_panel import slider_to_simulator_theta
+
     win = main_window
     panel = win.simulation_panel
 
-    panel.spin.setValue(45.0)        # degrees
-    panel._on_spin_committed()       # commit triggers command push
-    assert win.lattice.joint_angle == pytest.approx(math.radians(45.0))
+    # Slider at 45° → simulator radians via §6.2 mapping.
+    panel.spin.setValue(45.0)
+    panel._on_spin_committed()
+    assert win.lattice.joint_angle == pytest.approx(slider_to_simulator_theta(45.0))
 
-    # And round-trips: setting via slider value
+    # Slider at 90° → simulator radians = 0 (rest).
     panel._press_angle_rad = win.lattice.joint_angle
-    panel.slider.setValue(int(round(90.0 * panel._SCALE)))
+    panel.slider.setValue(int(round(90.0 * panel.SLIDER_SCALE)))
     panel._on_slider_released()
-    assert win.lattice.joint_angle == pytest.approx(math.radians(90.0))
+    assert win.lattice.joint_angle == pytest.approx(slider_to_simulator_theta(90.0))
+    assert win.lattice.joint_angle == pytest.approx(0.0, abs=1e-12)
 
 
 # ---------------------------------------------------------------------------
