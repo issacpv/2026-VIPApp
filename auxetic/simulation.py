@@ -56,7 +56,9 @@ class SimResult:
     """Result of ``Simulator.sweep_theta`` (SPEC §7.6).
 
     - ``theta_samples`` (radians, shape ``(n_steps,)``) — the sweep
-      parameter values, ``np.linspace(0, π, n_steps)``.
+      parameter values, ``np.linspace(-π/2, π/2, n_steps)``. Rest at
+      θ=0, compressed states at θ=±π/2 (SPEC §6.2 mathematical
+      parameterization).
     - ``poses`` (shape ``(n_steps, n_tiles * dofs_per_tile)``) — the
       projected pose at each step.
     - ``bbox_extents`` (shape ``(n_steps, dimension)``) — bounding-box
@@ -88,16 +90,29 @@ class TileSystem:
 
     def __init__(self, dimension: int,
                  tiles: list[np.ndarray],
-                 constraints: list[Constraint]):
+                 constraints: list[Constraint],
+                 tile_source: list[dict] | None = None):
         if dimension not in (2, 3):
             raise ValueError(f"TileSystem dimension must be 2 or 3, got {dimension}")
         for i, t in enumerate(tiles):
             if t.ndim != 2 or t.shape[1] != dimension:
                 raise ValueError(
                     f"tile {i} has shape {t.shape}; expected (N, {dimension})")
+        if tile_source is None:
+            # Stub: one ``{'type': 'unknown'}`` per tile. Pose-rendering
+            # in ``collect_export_geometry_from_posed_tiles`` raises
+            # ``ValueError`` when it sees ``'unknown'`` types — only the
+            # constraint-based simulation path tolerates a stub source.
+            tile_source = [{'type': 'unknown'} for _ in tiles]
+        if len(tile_source) != len(tiles):
+            raise ValueError(
+                f"tile_source length {len(tile_source)} != tiles length "
+                f"{len(tiles)}"
+            )
         self.dimension   = dimension
         self.tiles       = [np.asarray(t, dtype=float) for t in tiles]
         self.constraints = list(constraints)
+        self.tile_source = list(tile_source)
 
     # ------------------------------------------------------------------
 
@@ -141,7 +156,11 @@ class TileSystem:
             tiles = [t.copy() for t in tile_arrays_3d]
 
         constraints = [Constraint(*tup) for tup in constraint_tuples]
-        return cls(dimension, tiles, constraints)
+        # ``source`` is keyed in canonical lattice frame and survives the
+        # 2D-planar slicing path unchanged — only the vertex arrays get
+        # sliced down to (N, 2). The ``vertex_keys`` it carries are used
+        # by the pose-rendering path to detect strut pairs.
+        return cls(dimension, tiles, constraints, tile_source=source)
 
     @classmethod
     def from_files(cls, vertices_path: str, constraints_path: str,
@@ -153,7 +172,14 @@ class TileSystem:
         encode it: each vertex is just space-separated floats, and you
         only know whether they group as 2-vectors or 3-vectors by
         looking at the lattice that produced the file. Trailing
-        newlines and blank lines are tolerated."""
+        newlines and blank lines are tolerated.
+
+        Note: file-loaded TileSystems don't support pose rendering —
+        the kirigami file format doesn't carry tile-type metadata, so
+        every entry of ``tile_source`` is stubbed as
+        ``{'type': 'unknown'}``. The constraint-based simulation path
+        works fine; only ``collect_export_geometry_from_posed_tiles``
+        rejects unknown-type sources."""
         if dimension not in (2, 3):
             raise ValueError(f"dimension must be 2 or 3, got {dimension}")
 
@@ -478,15 +504,42 @@ class Simulator:
         if n_kirigami == 1:
             return kirigami_basis[:, 0]
 
-        # Multi-D — pick by load-axis projection (SPEC §7.3 TODO(physics)
-        # narrowed to "largest projection onto the load axis").
+        # PRIMARY: bipartite-alternating-rotation projection.
+        #
+        # If the tile-constraint graph is bipartite (typical for grid
+        # and grid-like kirigami topologies), the canonical
+        # rotating-squares mode has tiles in one color rotating one
+        # way and tiles in the other color rotating the opposite way.
+        # We build that target vector (±1 in each tile's rotation DOF
+        # by colour), project it onto the kirigami null space, and use
+        # the result if a non-trivial projection exists. This gives
+        # the visually-coherent pattern users expect — all tiles of
+        # one colour rotate the same direction.
+        alternating = self._project_alternating_rotation_onto_null(
+            kirigami_basis,
+        )
+        if alternating is not None:
+            return alternating
+
+        # FALLBACK: pick the mode with the strongest second-order
+        # bbox-extent curvature along the load axis. Used when the
+        # constraint graph isn't bipartite (rare in practice) or the
+        # alternating target projects to ~0.
+        #
+        # Earlier drafts of this fallback used a per-vertex-mean
+        # displacement heuristic. That formulation hits the SPEC §7.5
+        # dead-end: vertex displacements in symmetric auxetic modes
+        # cancel by construction, so the "best" score went to a
+        # non-auxetic translation mode and the negative spaces
+        # rotated incoherently. Curvature-based scoring (``+δ`` and
+        # ``-δ`` both compress for symmetric modes, so the second
+        # difference is non-zero and signed) is the right criterion.
         scores = np.array([
-            abs(self._mode_load_axis_projection(kirigami_basis[:, j]))
+            self._mode_bbox_change_alignment(kirigami_basis[:, j])
             for j in range(n_kirigami)
         ])
         max_score = scores.max()
         if max_score < 1e-12:
-            # Pathological: all modes are orthogonal to load axis.
             warnings.warn(
                 "All kirigami modes orthogonal to load axis; picking first."
             )
@@ -500,27 +553,127 @@ class Simulator:
             )
         return kirigami_basis[:, int(np.argmax(scores))]
 
-    def _mode_load_axis_projection(self, mode_vec: np.ndarray) -> float:
-        """Sum, over every tile vertex, of (per-vertex displacement
-        induced by ``mode_vec`` at rest pose) · load_axis.
+    def _project_alternating_rotation_onto_null(
+            self, kirigami_basis: np.ndarray) -> np.ndarray | None:
+        """If the tile-constraint graph is bipartite, build the
+        target vector ``[+1, +1, ..., -1, -1, ...]`` over per-tile
+        rotation DOFs (signs by 2-colouring) and project it onto the
+        provided kirigami null-space basis.
 
-        Each vertex contributes equally — no per-tile mass weighting —
-        per the prompt's spec for the §7.3 TODO(physics) tie-breaker."""
-        total = np.zeros(self.dimension)
-        for i, tile in enumerate(self.tile_system.tiles):
-            s = i * self.dofs
-            t_part = mode_vec[s:s + self.dimension]
+        Returns the unit-norm projected mode if non-trivial, else
+        ``None`` (signalling the caller to fall back to bbox-curvature
+        scoring).
+
+        Visual intent: the rotating-squares pattern. Tiles of one
+        colour rotate one way; tiles of the other colour rotate the
+        other way. The projection finds the kirigami mode closest to
+        that target — the SAME-SIGN block within each colour is what
+        makes the negative-space tiles rotate coherently.
+        """
+        if self.n_tiles < 2:
+            return None
+
+        # Build the tile-tile adjacency from the constraint records.
+        adj: list[list[int]] = [[] for _ in range(self.n_tiles)]
+        for c in self.tile_system.constraints:
+            if c.tile_a != c.tile_b:
+                adj[c.tile_a].append(c.tile_b)
+                adj[c.tile_b].append(c.tile_a)
+
+        # 2-colour each connected component via BFS. Bail if any edge
+        # would force two tiles into the same colour.
+        color = [-1] * self.n_tiles
+        for root in range(self.n_tiles):
+            if color[root] != -1:
+                continue
+            color[root] = 0
+            queue = [root]
+            while queue:
+                u = queue.pop(0)
+                for v in adj[u]:
+                    if color[v] == -1:
+                        color[v] = 1 - color[u]
+                        queue.append(v)
+                    elif color[v] == color[u]:
+                        return None   # not bipartite — fall back
+
+        # Build the target: ±1 in each tile's rotation DOF, zero in
+        # translation DOFs and in disconnected tiles.
+        target = np.zeros(self.n_tiles * self.dofs, dtype=float)
+        rot_offset = 2 if self.dimension == 2 else 5  # last DOF in 2D/3D
+        # In 3D the rotation DOFs are 3 axes; we put the target on the
+        # axis most aligned with the load axis so the alternating
+        # rotation produces compression along that axis.
+        for ti, c in enumerate(color):
+            if c < 0:
+                continue
+            s = ti * self.dofs
+            sign = +1.0 if c == 0 else -1.0
             if self.dimension == 2:
-                m_theta = mode_vec[s + 2]
-                # δv = t_part + θ·R(π/2)v
-                R90 = np.array([[0.0, -1.0], [1.0, 0.0]])
-                for v in tile:
-                    total += t_part + m_theta * (R90 @ v)
+                target[s + 2] = sign
             else:
-                m_omega = mode_vec[s + 3:s + 6]
-                for v in tile:
-                    total += t_part + np.cross(m_omega, v)
-        return float(np.dot(total, self.load_axis))
+                # In 3D, rotate about the load axis so the auxetic
+                # motion's rotation axis matches the load direction.
+                # ω_i = sign * load_axis (3-vector); the rotation DOFs
+                # at indices [s+3, s+4, s+5] hold (ω_x, ω_y, ω_z).
+                target[s + 3:s + 6] = sign * self.load_axis
+
+        norm = float(np.linalg.norm(target))
+        if norm < 1e-12:
+            return None
+        target = target / norm
+
+        # Project onto the kirigami null space.
+        coeffs = kirigami_basis.T @ target
+        proj   = kirigami_basis @ coeffs
+        proj_norm = float(np.linalg.norm(proj))
+        if proj_norm < 1e-3:
+            # Target is essentially orthogonal to the null space —
+            # the alternating-rotation pattern isn't kinematically
+            # achievable for this topology; let the bbox-curvature
+            # fallback try.
+            return None
+
+        picked = proj / proj_norm
+        # Sanity check: the picked mode must compress along the load
+        # axis. If it doesn't, the bipartite target is misaligned with
+        # the load axis (e.g., load axis chosen at 45°) and the
+        # bbox-curvature fallback is more useful.
+        if self._mode_bbox_change_alignment(picked) < 1e-9:
+            return None
+        return picked
+
+    def _mode_bbox_change_alignment(self, mode_vec: np.ndarray) -> float:
+        """Score a candidate kirigami mode by how strongly the
+        bounding-box extent CURVES along the load axis at the rest pose.
+
+        The criterion combines two ideas:
+
+        1. **Direction**: bbox-change direction (not mean per-vertex
+           displacement) — sibling of
+           :meth:`_displacement_direction_of_mode`. The §7.5 rationale
+           applies: averaging per-vertex displacements zeros out
+           symmetric auxetic modes by construction.
+        2. **Order**: second-order in ε. A genuine auxetic mode is
+           SYMMETRIC about rest — both ``+ε`` and ``-ε`` compress the
+           bbox the same way, so the first-order term is ~0 and only
+           the curvature ``d²(bbox)/dε²`` is informative. First-order
+           scoring (which the very first attempt at this fix used)
+           collapses inside the degenerate subspace of multiple axial
+           modes — it can't tell pure auxetic from pure axial-shift,
+           and noise sets the picked combination.
+
+        Returns ``|d²(bbox · load_axis)/dε²|`` evaluated by central
+        differencing. Larger = stronger axial compression curvature =
+        more auxetic.
+        """
+        delta = 1.0e-3
+        rest    = float(self._bbox_extents(self.rest_pose())               @ self.load_axis)
+        forward = float(self._bbox_extents(self.rest_pose() + delta * mode_vec) @ self.load_axis)
+        backward = float(self._bbox_extents(self.rest_pose() - delta * mode_vec) @ self.load_axis)
+        # Central second difference: f(+δ) + f(-δ) - 2 f(0) ≈ δ² · f''(0)
+        curvature = (forward + backward - 2.0 * rest) / (delta * delta)
+        return float(abs(curvature))
 
     # ==================================================================
     # Projection (SPEC §7.3 step 4)
@@ -541,17 +694,38 @@ class Simulator:
                 f"perturbed_pose shape {x0.shape}; expected "
                 f"({self.n_tiles * self.dofs},)"
             )
-        # Short-circuit: if the initial guess already has a small
-        # residual (warm-started from a previous projection), skip
-        # straight to it. trf with the tight tolerances below would
-        # otherwise spend many iterations chasing the gradient toward
-        # zero from an already-near-converged starting point — which
-        # makes warm-starting *slower* than cold-starting in practice.
-        if float(np.linalg.norm(self.constraint_residual(x0))) < 1e-10:
-            return x0
+        # Fast path: a few explicit Gauss-Newton iterations with the
+        # min-norm step. From a warm-started initial guess the
+        # residual is small (~Δθ² off-manifold from manifold curvature)
+        # and a single step usually drives it below the threshold —
+        # without scipy's trust-region overhead, which on near-
+        # converged inputs spends many iterations chasing tight
+        # gradient tolerances. Falls through to ``trf`` if GN diverges
+        # or stalls.
+        x = x0.copy()
+        r = self.constraint_residual(x)
+        r_norm = float(np.linalg.norm(r))
+        if r_norm < 1e-9:
+            return x
+        for _ in range(5):
+            J = self.assemble_jacobian(x)
+            try:
+                delta, *_ = np.linalg.lstsq(J, -r, rcond=None)
+            except np.linalg.LinAlgError:
+                break
+            x_new = x + delta
+            r_new = self.constraint_residual(x_new)
+            r_new_norm = float(np.linalg.norm(r_new))
+            if r_new_norm < 1e-9:
+                return x_new
+            if r_new_norm > r_norm:
+                # Diverging: fall through to scipy's robust trf.
+                break
+            x, r, r_norm = x_new, r_new, r_new_norm
+
         result = least_squares(
             self.constraint_residual,
-            x0,
+            x,
             jac=self.assemble_jacobian,
             method="trf",
             xtol=1e-9,
@@ -590,8 +764,15 @@ class Simulator:
 
     def sweep_theta(self, n_steps: int = 181, *,
                      warm_start: bool = True) -> SimResult:
-        """Sweep θ ∈ [0, π] along the kirigami mode and project to the
-        manifold at each step.
+        """Sweep θ ∈ [-π/2, +π/2] along the kirigami mode and project
+        to the manifold at each step.
+
+        Per SPEC §6.2, the simulator works in the *mathematical*
+        joint-angle parameterization: rest at θ=0, the two compressed
+        states at θ=±π/2. The GUI's physical 0°-180° slider is mapped
+        to this range at the boundary (``θ_physical_deg =
+        degrees(θ_simulator) + 90``); the simulator never sees
+        physical degrees.
 
         SPEC §7.3 step 5–6: at each θ_i, compute ``pose = θ_i * mode``
         (linear extrapolation around the rest pose), project to the
@@ -600,13 +781,13 @@ class Simulator:
         warm-start initial guess for the next step's projection — this
         is what makes the inner loop fast (without it, every step
         starts from the linear extrapolation, which is increasingly
-        wrong as θ grows and the manifold curves away).
+        wrong as |θ| grows and the manifold curves away).
 
         ``warm_start=False`` disables warm-starting (every step
         projects from the cold linear extrapolation). Used by the
         ``test_warm_start_speeds_up_sweep`` test to compare timings."""
         n_pose = self.n_tiles * self.dofs
-        theta_samples = np.linspace(0.0, np.pi, n_steps, dtype=float)
+        theta_samples = np.linspace(-np.pi / 2.0, np.pi / 2.0, n_steps, dtype=float)
         poses        = np.zeros((n_steps, n_pose), dtype=float)
         bbox_extents = np.zeros((n_steps, self.dimension), dtype=float)
 
@@ -724,52 +905,28 @@ class Simulator:
     # ==================================================================
 
     def _displacement_direction_of_mode(self, mode: np.ndarray) -> np.ndarray:
-        """Direction along which the mode primarily produces motion,
-        unit-normalised. SPEC §7.5 takes the dot product of this
-        direction with the load axis as its locking metric.
+        """Direction along which the kirigami mode produces axial
+        motion of the structure as a whole, unit-normalised. SPEC §7.5
+        takes the dot product of this direction with the load axis as
+        its locking metric.
 
-        Primary definition (matches the prompt): the mean per-vertex
-        displacement direction when the rest pose is perturbed by the
-        mode. At rest, a vertex moves by ``δt + δθ·R(π/2)·v`` (2D) or
-        ``δt + δω × v`` (3D) — the linearisation of the rotation
-        around the world origin.
+        Computed as the bounding-box change direction under a small
+        perturbation along the mode at rest. Captures the physically
+        meaningful question — does the mode move the structure along
+        this axis? — directly.
 
-        Fallback for symmetric modes: the mean is identically zero for
-        any auxetic mechanism with ν = -1 (e.g. rotating squares),
-        because vertex displacements come in opposite-sign pairs that
-        cancel. SPEC §7.5 explicitly flags the dot-product metric as
-        ``TODO(physics)``; rather than report such systems as
-        "misaligned" when they clearly compress along the load axis,
-        we fall back to the bbox-change direction in that case. That
-        captures the physical intent — does the mode produce motion
-        along this axis? — without the symmetry pathology."""
-        total = np.zeros(self.dimension)
-        n_verts = 0
-        R90 = np.array([[0.0, -1.0], [1.0, 0.0]]) if self.dimension == 2 else None
-        for i, tile in enumerate(self.tile_system.tiles):
-            s = i * self.dofs
-            t_part = mode[s:s + self.dimension]
-            if self.dimension == 2:
-                m_theta = mode[s + 2]
-                for v in tile:
-                    total += t_part + m_theta * (R90 @ v)
-                    n_verts += 1
-            else:
-                m_omega = mode[s + 3:s + 6]
-                for v in tile:
-                    total += t_part + np.cross(m_omega, v)
-                    n_verts += 1
-        if n_verts > 0:
-            mean_disp = total / n_verts
-            norm = float(np.linalg.norm(mean_disp))
-            if norm > 1e-9:
-                return mean_disp / norm
-
-        # Symmetric mode: mean cancels. Fall back to bbox change.
+        Note: an earlier draft of this helper averaged the per-vertex
+        displacement vectors and used that as the direction. That
+        formulation cancels by construction for any symmetric auxetic
+        mode (vertex displacements come in equal-and-opposite pairs;
+        rotating squares is the canonical example), making every
+        well-formed auxetic appear locked. SPEC §7.5 documents this
+        dead end and prescribes the bbox-change definition used here.
+        """
         delta = 1e-4
-        rest_extent = self._bbox_extents(self.rest_pose())
-        perturbed   = self.rest_pose() + delta * mode
-        new_extent  = self._bbox_extents(perturbed)
+        rest_extent  = self._bbox_extents(self.rest_pose())
+        perturbed    = self.rest_pose() + delta * mode
+        new_extent   = self._bbox_extents(perturbed)
         delta_extent = new_extent - rest_extent
         norm = float(np.linalg.norm(delta_extent))
         if norm < 1e-12:

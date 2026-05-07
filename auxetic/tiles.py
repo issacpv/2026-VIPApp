@@ -34,7 +34,7 @@ def collect_kirigami_tiles(points_nd, tri, ratio, mode, nz_layers):
             tiles.append(verts_3d)
             tile_source.append(source_meta)
 
-    if mode in [3, 6]:
+    if mode in [3, 6, 9]:
         pts_norm = points_nd
 
         groups       = build_3d_groups(pts_norm, tri, ratio)
@@ -60,7 +60,12 @@ def collect_kirigami_tiles(points_nd, tri, ratio, mode, nz_layers):
             add_tile(shrunk, {
                 'type':         'tetrahedron',
                 'simplex_idx':  s_idx,
-                'vertex_keys':  [tuple(pts_norm[simplex[i]]) for i in range(4)],
+                'vertex_keys':  [
+                    (float(pts_norm[simplex[i], 0]),
+                     float(pts_norm[simplex[i], 1]),
+                     float(pts_norm[simplex[i], 2]))
+                    for i in range(4)
+                ],
             })
 
         for key, pts_list in groups.items():
@@ -90,10 +95,10 @@ def collect_kirigami_tiles(points_nd, tri, ratio, mode, nz_layers):
 
     else:
         points_2d = points_nd
-        layers    = [0] if mode in [1, 4] else list(range(nz_layers))
+        layers    = [0] if mode in [1, 4, 7] else list(range(nz_layers))
 
         for z_idx in layers:
-            z_val = 0.0 if mode in [1, 4] else z_idx / max(nz_layers - 1, 1)
+            z_val = 0.0 if mode in [1, 4, 7] else z_idx / max(nz_layers - 1, 1)
 
             for s_idx, simplex in enumerate(tri.simplices):
                 tri_pts = points_2d[simplex]
@@ -106,6 +111,12 @@ def collect_kirigami_tiles(points_nd, tri, ratio, mode, nz_layers):
                     'simplex_idx': s_idx,
                     'z_idx':       z_idx,
                     'z_val':       z_val,
+                    'vertex_keys': [
+                        (float(points_2d[simplex[i], 0]),
+                         float(points_2d[simplex[i], 1]),
+                         float(z_val))
+                        for i in range(3)
+                    ],
                 })
 
             groups = {tuple(p): [] for p in points_2d}

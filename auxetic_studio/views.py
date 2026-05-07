@@ -3,6 +3,9 @@
 View2D — pyqtgraph PlotWidget with a background grid, a scatter of
 lattice points, and (when edit mode is on) draggable point handles
 backed by a custom ``DraggablePointsItem`` ScatterPlotItem subclass.
+The 2D view also has an Edge mode (M1) that renders triangulation
+edges as clickable line segments — a click toggles the per-edge
+Delaunay diagonal flip and emits ``edgeFlipRequested``.
 
 View3D — pyvistaqt QtInteractor showing the STL mesh produced by
 Lattice.to_stl() into a temp file.
@@ -19,6 +22,8 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QWidget, QVBoxLayout
 
 import pyvista as pv
+
+from auxetic import geometry as _geom
 
 try:
     from pyvistaqt import QtInteractor
@@ -144,6 +149,45 @@ class DraggablePointsItem(pg.ScatterPlotItem):
             self.sigHoverChanged.emit(idx)
 
 
+_EDGE_FLIPPED_PEN    = pg.mkPen(220, 60, 60,   width=2.0)
+_EDGE_FLIPPABLE_PEN  = pg.mkPen(30, 100, 200,  width=1.4)
+_EDGE_FROZEN_PEN     = pg.mkPen(170, 170, 170, width=1.0,
+                                 style=Qt.PenStyle.DashLine)
+
+
+class _EdgeItem(pg.PlotCurveItem):
+    """One clickable triangulation edge in 2D edge mode.
+
+    Three styles encode the edge's role:
+    - Red, solid, thick: currently flipped from the canonical Delaunay diagonal.
+    - Blue, solid: flippable (interior + convex quad), but not yet flipped.
+    - Grey, dashed: not flippable (boundary edge or non-convex quad).
+    """
+
+    sigEdgeClicked = pyqtSignal(object)  # edge tuple (i, j) with i < j
+
+    def __init__(self, edge, *, flipped: bool, flippable: bool):
+        super().__init__()
+        self.edge = (int(edge[0]), int(edge[1]))
+        self.flipped = bool(flipped)
+        self.flippable = bool(flippable)
+        if self.flipped:
+            pen = _EDGE_FLIPPED_PEN
+        elif self.flippable:
+            pen = _EDGE_FLIPPABLE_PEN
+        else:
+            pen = _EDGE_FROZEN_PEN
+        self.setPen(pen)
+        # Only flippable / flipped edges respond to clicks; frozen
+        # boundary edges are inert.
+        if self.flippable or self.flipped:
+            self.setClickable(True, width=8)
+            self.sigClicked.connect(self._on_clicked)
+
+    def _on_clicked(self, _curve):
+        self.sigEdgeClicked.emit(self.edge)
+
+
 class View2D(QWidget):
     """2-D scatter of lattice points over a grid.
 
@@ -151,10 +195,16 @@ class View2D(QWidget):
     - ``pointSelected(int)`` on click
     - ``pointMoveCompleted(int, ndarray, ndarray)`` on drag-release
       (old + new positions in lattice space)
+
+    In edge mode (M1), renders triangulation edges as clickable line
+    segments and emits ``edgeFlipRequested(edge, already_flipped)``
+    when one is clicked. Edit mode and edge mode are mutually
+    exclusive.
     """
 
     pointSelected       = pyqtSignal(int)
     pointMoveCompleted  = pyqtSignal(int, object, object)
+    edgeFlipRequested   = pyqtSignal(object, bool)  # edge tuple, already_flipped
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -184,6 +234,8 @@ class View2D(QWidget):
 
         self._lattice         = None
         self._edit_mode       = False
+        self._edge_mode       = False
+        self._edge_items: list[_EdgeItem] = []
         self.selected_index   = -1
         self._hover_index     = -1
         self._drag_old_pos    = None  # 2-vector captured at drag start
@@ -198,20 +250,52 @@ class View2D(QWidget):
             self.selected_index = -1
         if self._hover_index >= len(lattice.points):
             self._hover_index = -1
+        # 3D modes can't show edges meaningfully; force-exit edge mode
+        # if the lattice switched into one. The toolbar enable-state
+        # is also kept consistent in MainWindow.
+        if self._edge_mode and lattice is not None and lattice.mode in (3, 6, 9):
+            self._edge_mode = False
         self._refresh_visuals()
+        self._refresh_edges()
         self._auto_range()
 
     def set_edit_mode(self, on: bool) -> None:
         self._edit_mode = bool(on)
         self._scatter.setEditEnabled(self._edit_mode)
-        if not self._edit_mode:
+        if self._edit_mode:
+            # Edit and edge modes are mutually exclusive.
+            self._edge_mode = False
+        else:
             self.selected_index = -1
             self._hover_index = -1
         self._refresh_visuals()
+        self._refresh_edges()
+
+    def set_edge_mode(self, on: bool) -> None:
+        """Toggle the per-edge Delaunay flip mode.
+
+        When ``on`` is True, triangulation edges are rendered as
+        clickable line segments — a click fires ``edgeFlipRequested``
+        with the edge tuple and current flipped state. Edit and edge
+        modes are mutually exclusive; entering edge mode silently exits
+        edit mode.
+        """
+        self._edge_mode = bool(on)
+        if self._edge_mode:
+            self._edit_mode = False
+            self._scatter.setEditEnabled(False)
+            self.selected_index = -1
+            self._hover_index = -1
+        self._refresh_visuals()
+        self._refresh_edges()
 
     @property
     def edit_mode(self) -> bool:
         return self._edit_mode
+
+    @property
+    def edge_mode(self) -> bool:
+        return self._edge_mode
 
     # ------------------------------------------------------------------
     # Scatter handlers
@@ -323,6 +407,62 @@ class View2D(QWidget):
             x=xs, y=ys, size=sizes, brush=brushes, pen=_NORMAL_PEN,
         )
 
+    def _refresh_edges(self) -> None:
+        """Tear down old ``_EdgeItem``s and rebuild them from the
+        current triangulation. Cheap enough to call on every refresh
+        because typical lattices have ≤300 edges."""
+        for item in self._edge_items:
+            try:
+                self.plot.removeItem(item)
+            except Exception:
+                pass
+        self._edge_items.clear()
+
+        if self._lattice is None or not self._edge_mode:
+            return
+        # Edge mode only renders for 2D (and 2.5D, which stores 2-vec
+        # points internally). 3D modes have no per-edge concept.
+        pts_canon = np.asarray(self._lattice.points, dtype=float)
+        if pts_canon.ndim != 2 or pts_canon.shape[1] != 2:
+            return
+
+        pts_world = np.asarray(self._lattice.transformed_points(), dtype=float)
+        try:
+            flippable = set(_geom.flippable_edges(self._lattice.tri, pts_canon))
+        except Exception:
+            flippable = set()
+        flipped_now = set(self._lattice.edge_flips)
+
+        seen: set[tuple[int, int]] = set()
+        simplices = np.asarray(self._lattice.tri.simplices)
+        for simplex in simplices:
+            verts = [int(v) for v in simplex]
+            for k in range(3):
+                a, b = verts[k], verts[(k + 1) % 3]
+                if a > b: a, b = b, a
+                if (a, b) in seen:
+                    continue
+                seen.add((a, b))
+                item = _EdgeItem(
+                    (a, b),
+                    flipped   = (a, b) in flipped_now,
+                    flippable = (a, b) in flippable,
+                )
+                item.setData(
+                    x=[pts_world[a, 0], pts_world[b, 0]],
+                    y=[pts_world[a, 1], pts_world[b, 1]],
+                )
+                item.sigEdgeClicked.connect(self._on_edge_clicked)
+                self.plot.addItem(item)
+                self._edge_items.append(item)
+
+    def _on_edge_clicked(self, edge) -> None:
+        if self._lattice is None:
+            return
+        a, b = int(edge[0]), int(edge[1])
+        already_flipped = (a, b) in self._lattice.edge_flips
+        self.edgeFlipRequested.emit((a, b), already_flipped)
+
     def _auto_range(self) -> None:
         if self._lattice is None:
             return
@@ -372,6 +512,15 @@ class View3D(QWidget):
         self._tmp_stl_path = os.path.join(
             tempfile.gettempdir(), "auxetic_studio_view3d.stl"
         )
+        # Cached lattice ref so ``clear_pose`` can fall back to the
+        # default ``Lattice.to_stl()`` rendering without the caller
+        # having to re-supply the lattice.
+        self._cached_lattice = None
+        # Test-friendly tap: record the most recent show_pose call
+        # arguments so a headless test can spy without monkeypatching.
+        self.last_show_pose_args: tuple | None = None
+        # State flag — True between show_pose and clear_pose.
+        self._pose_view_active = False
 
         if force_placeholder or not _PYVISTAQT_AVAILABLE:
             return
@@ -384,6 +533,9 @@ class View3D(QWidget):
             self.interactor = None
 
     def update_lattice(self, lattice):
+        # Cache for ``clear_pose`` fall-back, regardless of whether
+        # we're headless or not. Tests rely on the cache being set.
+        self._cached_lattice = lattice
         if self.interactor is None:
             return
         try:
@@ -441,6 +593,111 @@ class View3D(QWidget):
         except Exception:
             pass
 
+    # ------------------------------------------------------------------
+    # Pose-driven rendering (Stage 6c — simulation playback path)
+    # ------------------------------------------------------------------
+
+    def show_pose(self, tile_system, pose) -> None:
+        """Render the tile system's vertices transformed by ``pose``.
+
+        Used during simulation playback to show the lattice deformed
+        along the kirigami mode. ``tile_system.tiles`` is already in
+        world frame (per ``TileSystem.from_lattice``'s contract), so
+        we apply only the per-tile pose on top — no separate
+        world-transform user-transform.
+
+        The mesh built here goes through the same
+        ``build_export_triangles`` pipeline ``Lattice.to_stl`` uses;
+        hubs, struts, and joint spheres all appear deformed alongside
+        the tile faces. Shape parameters (strut radius, sphere counts,
+        etc.) are pulled from the cached lattice when available so the
+        pose render matches the static render's appearance.
+
+        ``last_show_pose_args`` is set to ``(tile_system, pose.copy())``
+        so headless tests can verify the call without monkeypatching."""
+        import numpy as _np
+        self._pose_view_active = True
+        self.last_show_pose_args = (tile_system, _np.asarray(pose, dtype=float).copy())
+
+        if self.interactor is None:
+            return
+
+        triangles = self._build_pose_mesh_triangles(
+            tile_system, pose, lattice=self._cached_lattice,
+        )
+        if not triangles:
+            return
+
+        try:
+            mesh = _triangles_to_polydata(triangles)
+        except Exception:
+            return
+
+        if self._mesh_actor is not None:
+            try:
+                self.interactor.remove_actor(self._mesh_actor)
+            except Exception:
+                pass
+            self._mesh_actor = None
+        try:
+            self._mesh_actor = self.interactor.add_mesh(
+                mesh, color="lightsteelblue", show_edges=False, smooth_shading=True,
+            )
+        except Exception:
+            self._mesh_actor = None
+
+    def clear_pose(self) -> None:
+        """Drop the simulation-playback mesh and re-render the cached
+        lattice via the default ``Lattice.to_stl`` path. Called by the
+        SimulationPanel when the simulation is invalidated."""
+        self._pose_view_active = False
+        self.last_show_pose_args = None
+        if self._cached_lattice is not None:
+            self.update_lattice(self._cached_lattice)
+
+    @staticmethod
+    def _build_pose_mesh_triangles(tile_system, pose, *, lattice=None):
+        """Apply ``pose`` to ``tile_system`` and return the full deformed
+        lattice mesh — tile solids, hub solids, strut tubes, and joint
+        spheres — as a flat list of 3-vertex triangles.
+
+        The pipeline mirrors ``Lattice.to_stl``: pose-transformed tile
+        vertices feed into ``collect_export_geometry_from_posed_tiles``
+        (which dispatches per ``tile_source[i]['type']`` and detects
+        struts via shared canonical lattice keys), then the resulting
+        ``(strut_curves, all_triangles, joint_positions)`` triple feeds
+        ``build_export_triangles`` unchanged. ``lattice`` (when
+        supplied) provides the shape parameters so the pose render
+        matches the static render's tube radii and sphere counts."""
+        from auxetic.geometry import (
+            collect_export_geometry_from_posed_tiles,
+            build_export_triangles,
+        )
+
+        posed_tiles = [
+            _apply_tile_pose(tile_system.tiles[i], pose, i, tile_system.dimension)
+            for i in range(len(tile_system.tiles))
+        ]
+
+        strut_curves, solid_triangles, joint_positions = (
+            collect_export_geometry_from_posed_tiles(
+                posed_tiles, tile_system.tile_source, tile_system.dimension,
+            )
+        )
+
+        kwargs = {"verbose": False}
+        if lattice is not None:
+            # Mirror ``Lattice.shape_params`` defaults used by
+            # ``Lattice.to_stl`` so hub/strut/sphere proportions match
+            # the static render. Sphere ring/segment counts aren't
+            # exposed on Lattice, so they fall through to the module
+            # constants ``build_export_triangles`` reads from.
+            kwargs["strut_radius"]        = float(lattice.strut_radius)
+            kwargs["joint_sphere_radius"] = float(lattice.joint_sphere_radius)
+        return build_export_triangles(
+            strut_curves, solid_triangles, joint_positions, **kwargs
+        )
+
     def close(self):
         if self.interactor is not None:
             try:
@@ -448,3 +705,48 @@ class View3D(QWidget):
             except Exception:
                 pass
         super().close()
+
+
+def _apply_tile_pose(tile, pose, tile_idx, dimension):
+    """Apply per-tile pose ``[tx, ty, θ]`` (2D) or
+    ``[tx, ty, tz, rx, ry, rz]`` (3D, axis-angle) to ``tile``'s vertex
+    array. Same convention as ``Simulator.assemble_jacobian`` — rotate
+    around the origin, then translate — so a constraint-satisfying
+    ``pose`` produces constraint-satisfying world-frame vertices.
+
+    Used by ``View3D._build_pose_mesh_triangles`` and the matching
+    test that promotes the Stage 6c diagnostic to a permanent
+    invariant."""
+    from scipy.spatial.transform import Rotation as _R
+
+    dofs = 3 if dimension == 2 else 6
+    s = tile_idx * dofs
+    if dimension == 2:
+        tx, ty, theta = float(pose[s]), float(pose[s + 1]), float(pose[s + 2])
+        c, sn = np.cos(theta), np.sin(theta)
+        R = np.array([[c, -sn], [sn, c]])
+        return np.asarray(tile, dtype=float) @ R.T + np.array([tx, ty])
+    else:
+        t = np.asarray(pose[s:s + 3], dtype=float)
+        omega = np.asarray(pose[s + 3:s + 6], dtype=float)
+        if float(np.linalg.norm(omega)) < 1e-12:
+            R = np.eye(3)
+        else:
+            R = _R.from_rotvec(omega).as_matrix()
+        return np.asarray(tile, dtype=float) @ R.T + t
+
+
+def _triangles_to_polydata(triangles):
+    """Stack a list of (3, 3) triangles into a pyvista PolyData."""
+    import numpy as _np
+    arr = _np.asarray(triangles, dtype=float)        # (n_tris, 3, 3)
+    n_tris = arr.shape[0]
+    points = arr.reshape(-1, 3)                       # (3 * n_tris, 3)
+    # PyVista face encoding: [n_verts, i0, i1, i2, n_verts, ...]
+    faces = _np.empty(n_tris * 4, dtype=_np.int64)
+    faces[0::4] = 3
+    indices = _np.arange(n_tris * 3, dtype=_np.int64).reshape(n_tris, 3)
+    faces[1::4] = indices[:, 0]
+    faces[2::4] = indices[:, 1]
+    faces[3::4] = indices[:, 2]
+    return pv.PolyData(points, faces)

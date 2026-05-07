@@ -29,6 +29,7 @@ from .commands import (
     ResetToOriginalCommand,
     RotationChangeCommand,
     FlipCommand,
+    FlipEdgeCommand,
     JointAngleChangeCommand,
 )
 
@@ -38,12 +39,27 @@ VIEW_3D = 1
 
 # Modes for which 2D point editing is allowed (per the §4.1.1 deferral
 # captured in the prompt: 3D editing is out of scope for this stage).
-_EDITABLE_MODES = (1, 2, 4, 5)
+# Modes 7 and 8 are 2D / 2.5D mesh-import — they share the editor surface
+# with the random/grid 2D modes since their points live in 2-vector
+# canonical form too.
+_EDITABLE_MODES = (1, 2, 4, 5, 7, 8)
+# Modes for which the per-edge Delaunay flip GUI is meaningful (M1).
+# Grid modes (4, 5) have flippable diagonals too, but their canonical
+# triangulation is constructed deterministically and the user usually
+# wants those preserved — flipping is still allowed but starts from
+# the canonical state.
+_EDGE_FLIP_MODES = (1, 2, 4, 5, 7, 8)
 _EDIT_DISABLED_TOOLTIP = (
     "3D editing is not supported in this version. "
-    "Switch to a 2D mode (1, 2, 4, or 5) to edit points."
+    "Switch to a 2D mode to edit points."
 )
 _EDIT_ENABLED_TOOLTIP = "Toggle edit mode (drag points to reshape the lattice)"
+_EDGE_DISABLED_TOOLTIP = (
+    "Per-edge Delaunay flips are 2D-only in M1. Switch to a 2D / 2.5D mode."
+)
+_EDGE_ENABLED_TOOLTIP = (
+    "Toggle edge mode (click a triangulation edge to flip its diagonal)"
+)
 
 
 class MainWindow(QMainWindow):
@@ -68,6 +84,7 @@ class MainWindow(QMainWindow):
         self.view_3d = View3D(self, force_placeholder=headless_3d)
 
         self.view_2d.pointMoveCompleted.connect(self._on_point_move_completed)
+        self.view_2d.edgeFlipRequested.connect(self._on_edge_flip_requested)
 
         self.stack = QStackedWidget(self)
         self.stack.addWidget(self.view_2d)   # index VIEW_2D
@@ -79,6 +96,7 @@ class MainWindow(QMainWindow):
         self.inspector.parameterChanged.connect(self._on_inspector_parameter_changed)
         self.inspector.rotationChangeRequested.connect(self._on_rotation_change_requested)
         self.inspector.flipChangeRequested.connect(self._on_flip_change_requested)
+        self.inspector.meshImportRequested.connect(self._on_mesh_import_requested)
 
         dock = QDockWidget("Inspector", self)
         dock.setAllowedAreas(
@@ -89,8 +107,13 @@ class MainWindow(QMainWindow):
         self._inspector_dock = dock
 
         # ---- simulation panel dock (right, below inspector) --------------
-        # SPEC §6.2 / §7 — currently hosts only the joint angle slider.
-        self.simulation_panel = SimulationPanel(self.lattice, self)
+        # SPEC §6.2 / §7 — Stage 6c ships the simulator runner UI.
+        # The panel holds a reference to View3D so it can drive
+        # ``show_pose`` directly during slider scrub/play, without
+        # MainWindow having to mediate every frame.
+        self.simulation_panel = SimulationPanel(
+            self.lattice, view_3d=self.view_3d, parent=self,
+        )
         self.simulation_panel.jointAngleChangeRequested.connect(
             self._on_joint_angle_change_requested
         )
@@ -111,6 +134,7 @@ class MainWindow(QMainWindow):
 
         # initial state
         self._update_edit_action_enabled()
+        self._update_edge_action_enabled()
         self._refresh_views()
 
     # =====================================================================
@@ -147,6 +171,14 @@ class MainWindow(QMainWindow):
         self.edit_action.setToolTip(_EDIT_ENABLED_TOOLTIP)
         self.edit_action.toggled.connect(self.set_edit_mode)
         tb.addAction(self.edit_action)
+
+        # Edge-mode toggle (M1) — click triangulation edges to flip
+        # their Delaunay diagonal. Mutually exclusive with Edit mode.
+        self.edge_action = QAction("Edge", self)
+        self.edge_action.setCheckable(True)
+        self.edge_action.setToolTip(_EDGE_ENABLED_TOOLTIP)
+        self.edge_action.toggled.connect(self.set_edge_mode)
+        tb.addAction(self.edge_action)
 
         # SPEC §6 orientation-mode toggle. Per the scope-fallback clause
         # in the Stage 5 prompt, the 3D gizmo (and the matching 2D
@@ -305,7 +337,7 @@ class MainWindow(QMainWindow):
         # (Implementing the §4.3 confirmation dialog is out of scope here.)
         self.lattice.regenerate()
         self.undo_stack.clear()  # re-roll throws away edit history
-        self._refresh_state()
+        self._on_lattice_structurally_changed()
 
     def _refresh_state(self):
         """Refresh inspector + simulation panel + views + mode-gated
@@ -314,7 +346,22 @@ class MainWindow(QMainWindow):
         self.inspector.refresh_from_lattice()
         self.simulation_panel.refresh_from_lattice()
         self._update_edit_action_enabled()
+        self._update_edge_action_enabled()
         self._refresh_views()
+
+    def _on_lattice_structurally_changed(self):
+        """Like ``_refresh_state``, but also invalidates the simulation
+        panel. Used as the ``on_change`` callback for every command
+        EXCEPT ``JointAngleChangeCommand`` — the joint angle is the
+        simulator's parameter, not its input, so scrubbing the
+        slider/spinbox doesn't change the trajectory or metrics
+        and shouldn't force a rerun.
+
+        Per SPEC §7.7 / Stage 6c prompt: ``regenerate``, point edits,
+        rotation/flip, mode/ratio/nz_layers, and preset load all
+        invalidate; joint-angle changes don't."""
+        self._refresh_state()
+        self.simulation_panel.mark_outdated()
 
     # =====================================================================
     # Edit mode
@@ -343,6 +390,9 @@ class MainWindow(QMainWindow):
         if on and self.lattice.mode not in _EDITABLE_MODES:
             self.edit_action.setChecked(False)
             return
+        if on and self.edge_action.isChecked():
+            # Mutually exclusive with edge mode.
+            self.edge_action.setChecked(False)
         self.view_2d.set_edit_mode(on)
         if on:
             self._set_view_mode(VIEW_2D)
@@ -350,9 +400,41 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage("Edit mode OFF")
 
+    def _update_edge_action_enabled(self) -> None:
+        """Mode-gate the Edge toolbar button. 3D modes have no per-edge
+        flip semantics in M1, so the action is disabled there."""
+        editable = self.lattice.mode in _EDGE_FLIP_MODES
+        self.edge_action.setEnabled(editable)
+        self.edge_action.setToolTip(
+            _EDGE_ENABLED_TOOLTIP if editable else _EDGE_DISABLED_TOOLTIP
+        )
+        if not editable and self.edge_action.isChecked():
+            self.edge_action.setChecked(False)  # triggers set_edge_mode(False)
+
+    def set_edge_mode(self, on: bool) -> None:
+        """Slot for ``edge_action.toggled``. Mirrors ``set_edit_mode``
+        for the per-edge Delaunay flip workflow."""
+        on = bool(on)
+        if on and self.lattice.mode not in _EDGE_FLIP_MODES:
+            self.edge_action.setChecked(False)
+            return
+        if on and self.edit_action.isChecked():
+            self.edit_action.setChecked(False)
+        self.view_2d.set_edge_mode(on)
+        if on:
+            self._set_view_mode(VIEW_2D)
+            self.statusBar().showMessage(
+                "Edge mode ON — click a triangulation edge to flip its diagonal")
+        else:
+            self.statusBar().showMessage("Edge mode OFF")
+
     @property
     def edit_mode(self) -> bool:
         return bool(self.edit_action.isChecked())
+
+    @property
+    def edge_mode(self) -> bool:
+        return bool(self.edge_action.isChecked())
 
     def delete_selected_point(self) -> None:
         """Public so tests (and the Delete shortcut) can both call it.
@@ -369,7 +451,7 @@ class MainWindow(QMainWindow):
             )
             return
         cmd = DeletePointCommand(self.lattice, idx,
-                                  on_change=self._refresh_state)
+                                  on_change=self._on_lattice_structurally_changed)
         self.undo_stack.push(cmd)
         # The deleted index disappears from the array; clear selection.
         self.view_2d.selected_index = -1
@@ -384,7 +466,7 @@ class MainWindow(QMainWindow):
         are undoable."""
         cmd = ParameterChangeCommand(
             self.lattice, field, old_value, new_value,
-            on_change=self._refresh_state,
+            on_change=self._on_lattice_structurally_changed,
         )
         self.undo_stack.push(cmd)
 
@@ -392,12 +474,22 @@ class MainWindow(QMainWindow):
         """Drag-release in View2D: one undoable step per move (SPEC §4.2)."""
         cmd = MovePointCommand(
             self.lattice, idx, old_pos, new_pos,
-            on_change=self._refresh_state,
+            on_change=self._on_lattice_structurally_changed,
+        )
+        self.undo_stack.push(cmd)
+
+    def _on_edge_flip_requested(self, edge, already_flipped):
+        """Edge click in View2D → ``FlipEdgeCommand`` (M1)."""
+        cmd = FlipEdgeCommand(
+            self.lattice, edge, bool(already_flipped),
+            on_change=self._on_lattice_structurally_changed,
         )
         self.undo_stack.push(cmd)
 
     def _on_reset_to_original(self):
-        cmd = ResetToOriginalCommand(self.lattice, on_change=self._refresh_state)
+        cmd = ResetToOriginalCommand(
+            self.lattice, on_change=self._on_lattice_structurally_changed,
+        )
         self.undo_stack.push(cmd)
         self.statusBar().showMessage("Reset to original points")
 
@@ -408,14 +500,14 @@ class MainWindow(QMainWindow):
         rotation is undoable just like any other parameter change."""
         cmd = RotationChangeCommand(
             self.lattice, old_rotation, new_rotation,
-            on_change=self._refresh_state,
+            on_change=self._on_lattice_structurally_changed,
         )
         self.undo_stack.push(cmd)
 
     def _on_flip_change_requested(self, old_value, new_value):
         cmd = FlipCommand(
             self.lattice, old_value, new_value,
-            on_change=self._refresh_state,
+            on_change=self._on_lattice_structurally_changed,
         )
         self.undo_stack.push(cmd)
 
@@ -460,6 +552,33 @@ class MainWindow(QMainWindow):
         self.undo_stack.clear()
         self._current_path = path
         self.setWindowTitle(f"Auxetic Studio — {os.path.basename(path)}")
+        self._refresh_state()
+
+    def _on_mesh_import_requested(self, path: str, decimate_to):
+        """Replace ``self.lattice`` with the result of
+        ``Lattice.from_mesh(path)``. The dimensionality follows the
+        inspector's current ``dim_combo`` selection at the moment of
+        the import. Like File → Open this is a major action that
+        clears the undo stack."""
+        from auxetic import Lattice
+        # Pull dim from the inspector's current state, not from the
+        # lattice mode (which may still reflect the pre-import mode).
+        dim_label = str(self.inspector.dim_combo.currentData())
+        try:
+            n = int(decimate_to) if decimate_to is not None else None
+            new_lattice = Lattice.from_mesh(path, dim=dim_label, decimate_to=n)
+        except Exception as e:
+            QMessageBox.critical(self, "Mesh import failed", str(e))
+            # Revert the inspector's combos to the still-current lattice.
+            self.inspector.refresh_from_lattice()
+            return
+        self.lattice = new_lattice
+        self.inspector.set_lattice(self.lattice)
+        self.simulation_panel.set_lattice(self.lattice)
+        self.undo_stack.clear()
+        self._current_path = None
+        self.setWindowTitle(
+            f"Auxetic Studio — {os.path.basename(path)} (mesh)")
         self._refresh_state()
 
     def _on_save(self):
@@ -556,6 +675,16 @@ class MainWindow(QMainWindow):
         # pyvistaqt requires explicit close to release the VTK render window
         try:
             self.view_3d.close()
+        except Exception:
+            pass
+        # Stop the simulation panel's QTimer + close its matplotlib
+        # figure explicitly — Qt's deferred-deletion path is not
+        # synchronous enough to guarantee these are gone before the
+        # next test's QTest.qWait pumps the event loop. Without this,
+        # the play-animation test crashes when run after a few prior
+        # MainWindow lifecycles in the same process.
+        try:
+            self.simulation_panel.shutdown()
         except Exception:
             pass
         super().closeEvent(event)

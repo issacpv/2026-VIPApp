@@ -141,28 +141,256 @@ def triangulate_grid_symmetric(nx, ny):
     return points, np.array(triangles)
 
 
-def generate_points(n_points, mode):
-    if mode == 3:
-        pts = np.random.rand(n_points, 3)
-        return pts, Delaunay(pts)
-    elif mode == 6:
-        cbrt = max(2, round(n_points ** (1 / 3)))
-        return triangulate_3d_grid_symmetric(cbrt, cbrt, cbrt)
-    elif mode in [4, 5]:
-        def factor_pair(n):
-            for i in range(int(np.sqrt(n)), 0, -1):
-                if n % i == 0: return i, n // i
-            return 1, n
-        nx2d, ny2d = factor_pair(n_points)
-        pts, tris = triangulate_grid_symmetric(nx2d, ny2d)
+def _density_bias_inv_cdf(u: np.ndarray, law: str, strength: float) -> np.ndarray:
+    """Map uniform samples ``u`` ∈ [0, 1] through a density-biasing
+    inverse-CDF for the chosen ``law``.
 
-        class MockTri:
-            def __init__(self, s): self.simplices = np.array(s)
+    ``strength`` parameterises how skewed the result is. ``strength = 0``
+    (and ``law = "uniform"``) recover ``u`` unchanged for every law.
 
-        return pts, MockTri(tris)
-    else:
-        pts = np.random.rand(n_points, 2)
+    - ``"linear"``: linear-ramp density ρ(x) = 1 + s·(2x − 1) on [0, 1],
+      ``s ∈ [-1, 1]``. Positive s biases samples toward x = 1.
+    - ``"log"``: logarithmic CDF x = log(1 + u·(e^s − 1)) / s. The
+      inverse-CDF is concave so samples skew above the diagonal —
+      positive s biases toward x = 1.
+    - ``"exp"``: exponential CDF x = (e^(s·u) − 1) / (e^s − 1). The
+      inverse-CDF is convex so samples skew below the diagonal —
+      positive s biases toward x = 0. (To bias toward x = 1 with an
+      exponential curve, use ``law="log"``; to bias toward x = 0 with
+      a logarithmic curve, use ``law="exp"``. The two laws are
+      inverses of each other.)
+    """
+    if law == "uniform" or abs(strength) < 1e-12:
+        return u
+    if law == "linear":
+        s = float(np.clip(strength, -1.0, 1.0))
+        if abs(s) < 1e-12:
+            return u
+        disc = (1.0 - s) ** 2 + 4.0 * s * u
+        return (-(1.0 - s) + np.sqrt(disc)) / (2.0 * s)
+    if law == "log":
+        return np.log1p(u * np.expm1(strength)) / strength
+    if law == "exp":
+        return np.expm1(strength * u) / np.expm1(strength)
+    raise ValueError(f"Unknown density_law: {law!r}")
+
+
+def generate_points(n_points, mode, *,
+                    density_axis: str = "none",
+                    density_law:  str = "uniform",
+                    density_strength: float = 1.0):
+    """Generate the lattice point cloud and its triangulation for ``mode``.
+
+    With every keyword arg at its default the function reproduces the
+    original V20 script's output byte-for-byte (regression-tested in
+    ``tests/test_regression.py``).
+
+    The optional density-gradient knobs only take effect for the random
+    Delaunay modes (1, 2, 3). Grid modes (4, 5, 6) ignore them — their
+    points are deterministic by construction.
+    """
+    bias_active = (
+        density_axis != "none"
+        and density_law != "uniform"
+        and mode in (1, 2, 3)
+    )
+
+    if not bias_active:
+        # Legacy code path — must remain byte-identical to V20.
+        if mode == 3:
+            pts = np.random.rand(n_points, 3)
+            return pts, Delaunay(pts)
+        elif mode == 6:
+            cbrt = max(2, round(n_points ** (1 / 3)))
+            return triangulate_3d_grid_symmetric(cbrt, cbrt, cbrt)
+        elif mode in [4, 5]:
+            def factor_pair(n):
+                for i in range(int(np.sqrt(n)), 0, -1):
+                    if n % i == 0: return i, n // i
+                return 1, n
+            nx2d, ny2d = factor_pair(n_points)
+            pts, tris = triangulate_grid_symmetric(nx2d, ny2d)
+
+            class MockTri:
+                def __init__(self, s): self.simplices = np.array(s)
+
+            return pts, MockTri(tris)
+        else:
+            pts = np.random.rand(n_points, 2)
+            return pts, Delaunay(pts)
+
+    # Biased random Delaunay path (modes 1, 2, 3).
+    dim = 3 if mode == 3 else 2
+    pts = np.random.rand(n_points, dim)
+    axis_idx = {"x": 0, "y": 1, "z": 2}.get(density_axis, -1)
+    if 0 <= axis_idx < dim:
+        pts[:, axis_idx] = _density_bias_inv_cdf(
+            pts[:, axis_idx], density_law, density_strength)
+    return pts, Delaunay(pts)
+
+
+# ---------------------------------------------------------------------------
+# Edge-flip apparatus (2D only).
+#
+# In a 2D triangulation, each interior edge is shared by exactly two
+# triangles; together those triangles form a quadrilateral with one
+# diagonal (the edge). Flipping the edge swaps that diagonal for the
+# other one. The flip is geometrically valid iff the quad is strictly
+# convex; otherwise the result self-intersects.
+#
+# 3D tetrahedral flips (2-3 / 3-2 bistellar moves) are intentionally
+# out of scope for M1 — the convexity book-keeping is much harder and
+# not required for the kirigami pipeline yet.
+# ---------------------------------------------------------------------------
+
+
+class _FlippedTri:
+    """Lightweight stand-in for ``scipy.spatial.Delaunay``, exposing the
+    ``simplices`` attribute (the only thing the downstream geometry and
+    tile-collection pipeline reads off ``tri``)."""
+
+    __slots__ = ("simplices",)
+
+    def __init__(self, simplices):
+        self.simplices = np.asarray(simplices, dtype=np.int64)
+
+
+def _cross2d(u, v) -> float:
+    """Signed scalar 2D cross product ``u_x·v_y − u_y·v_x``. Used in place
+    of ``np.cross`` on 2-vectors, which is deprecated in NumPy 2.0."""
+    return float(u[0]) * float(v[1]) - float(u[1]) * float(v[0])
+
+
+def _orient_ccw(triangle, points_2d):
+    """Return ``triangle`` with vertex order swapped if needed so its
+    signed area is non-negative (counter-clockwise)."""
+    a, b, c = (int(v) for v in triangle)
+    cross = _cross2d(points_2d[b] - points_2d[a],
+                     points_2d[c] - points_2d[a])
+    return [a, b, c] if cross >= 0.0 else [a, c, b]
+
+
+def _quad_is_strictly_convex(pa, pb, pc, pd):
+    """``(a, b)`` is the candidate diagonal; ``c`` and ``d`` are the
+    apex vertices of the two adjacent triangles. The quad is strictly
+    convex iff each diagonal separates the other diagonal's endpoints —
+    i.e. ``c`` and ``d`` lie on opposite sides of line ``(a, b)`` AND
+    ``a`` and ``b`` lie on opposite sides of line ``(c, d)``."""
+    s1 = _cross2d(pb - pa, pc - pa) * _cross2d(pb - pa, pd - pa)
+    s2 = _cross2d(pd - pc, pa - pc) * _cross2d(pd - pc, pb - pc)
+    return s1 < 0.0 and s2 < 0.0
+
+
+def flippable_edges(tri, points):
+    """Return the sorted list of edges in ``tri`` that can be diagonal-flipped.
+
+    Each edge is a tuple ``(i, j)`` with ``i < j`` referring to vertex
+    indices into ``points``. Boundary edges (one adjacent triangle) and
+    non-convex-quad edges are excluded. Returns ``[]`` for 3D
+    triangulations or otherwise unsupported inputs.
+    """
+    pts = np.asarray(points, float)
+    if pts.ndim != 2 or pts.shape[1] != 2:
+        return []
+    simplices = np.asarray(tri.simplices)
+    if simplices.size == 0 or simplices.shape[1] != 3:
+        return []
+
+    edge_to_opps: dict[tuple[int, int], list[int]] = {}
+    for simplex in simplices:
+        s = [int(v) for v in simplex]
+        for k in range(3):
+            a, b = s[k], s[(k + 1) % 3]
+            if a > b:
+                a, b = b, a
+            opp = s[(k + 2) % 3]
+            edge_to_opps.setdefault((a, b), []).append(opp)
+
+    out: list[tuple[int, int]] = []
+    for (a, b), opps in sorted(edge_to_opps.items()):
+        if len(opps) != 2:
+            continue
+        c, d = opps
+        if _quad_is_strictly_convex(pts[a], pts[b], pts[c], pts[d]):
+            out.append((a, b))
+    return out
+
+
+def apply_edge_flips(tri, points, flips):
+    """Apply ``flips`` (an iterable of ``(i, j)`` edges) to ``tri``.
+
+    Flips are applied in sorted order on the *current* triangulation
+    state, so a sequence of flips compounds. Edges that are not
+    currently flippable (boundary, non-convex quad, or no longer present
+    after earlier flips) are silently skipped.
+
+    The returned object exposes a ``.simplices`` attribute compatible
+    with the rest of the geometry pipeline; the original ``tri`` is
+    returned unchanged when ``flips`` is empty.
+    """
+    if not flips:
+        return tri
+    pts = np.asarray(points, float)
+    simplices_in = np.asarray(tri.simplices)
+    if (pts.ndim != 2 or pts.shape[1] != 2 or
+            simplices_in.size == 0 or simplices_in.shape[1] != 3):
+        return tri
+
+    simplices = simplices_in.astype(np.int64, copy=True)
+    flips_sorted = sorted({tuple(sorted((int(i), int(j)))) for i, j in flips})
+
+    for a, b in flips_sorted:
+        adj_idx: list[int] = []
+        for ti in range(simplices.shape[0]):
+            verts = set(int(v) for v in simplices[ti])
+            if a in verts and b in verts:
+                adj_idx.append(ti)
+        if len(adj_idx) != 2:
+            continue
+        t1, t2 = adj_idx
+        c = next(int(v) for v in simplices[t1] if int(v) not in (a, b))
+        d = next(int(v) for v in simplices[t2] if int(v) not in (a, b))
+        if not _quad_is_strictly_convex(pts[a], pts[b], pts[c], pts[d]):
+            continue
+        simplices[t1] = _orient_ccw([a, c, d], pts)
+        simplices[t2] = _orient_ccw([b, c, d], pts)
+
+    return _FlippedTri(simplices)
+
+
+def points_from_mesh_vertices(verts: np.ndarray, mode: int):
+    """Build the (points, tri) pair for mesh-import modes 7, 8, 9.
+
+    ``verts`` is the (N, 3) array of unit-cube-normalised vertices the
+    user imported. For 2D / 2.5D modes (7, 8) the z-coordinate is
+    dropped before deduplicating and triangulating; mode 9 keeps the
+    full 3D point cloud.
+    """
+    arr = np.asarray(verts, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] != 3:
+        raise ValueError(
+            f"points_from_mesh_vertices: verts must be (N, 3), got {arr.shape}")
+
+    if mode in (7, 8):
+        xy = arr[:, :2]
+        rounded = np.round(xy, 9)
+        _, idx = np.unique(rounded, axis=0, return_index=True)
+        pts = xy[np.sort(idx)]
+        if len(pts) < 3:
+            raise ValueError(
+                f"mode {mode} requires at least 3 distinct XY vertices "
+                f"after dedup; got {len(pts)}.")
         return pts, Delaunay(pts)
+
+    if mode == 9:
+        if len(arr) < 4:
+            raise ValueError(
+                f"mode 9 requires at least 4 distinct vertices for 3D "
+                f"Delaunay; got {len(arr)}.")
+        return arr, Delaunay(arr)
+
+    raise ValueError(
+        f"points_from_mesh_vertices only supports modes 7, 8, 9; got {mode}.")
 
 
 def make_truncated_cuboctahedron(center, scale):
@@ -447,7 +675,7 @@ def collect_export_geometry(points_nd, tri, ratio, mode, nz_layers):
         key = tuple(np.round(pt, 8))
         joint_positions.add(key)
 
-    if mode in [3, 6]:
+    if mode in [3, 6, 9]:
         pts_norm = points_nd
         groups   = build_3d_groups(pts_norm, tri, ratio)
 
@@ -468,19 +696,19 @@ def collect_export_geometry(points_nd, tri, ratio, mode, nz_layers):
 
     else:
         points_2d = points_nd
-        layers    = [0] if mode in [1, 4] else list(range(nz_layers))
+        layers    = [0] if mode in [1, 4, 7] else list(range(nz_layers))
 
         for simplex in tri.simplices:
             tri_pts = points_2d[simplex]
             c2d     = tri_pts.mean(axis=0)
             t2d     = np.array([(1 - ratio) * tri_pts[i] + ratio * c2d
                                  for i in range(3)])
-            if mode in [1, 4]:
+            if mode in [1, 4, 7]:
                 face3 = np.hstack([t2d, np.zeros((3, 1))])
                 all_triangles.extend(extrude_polygon_solid(face3))
                 for pt in face3:
                     register_joint(pt)
-            elif mode in [2, 5]:
+            elif mode in [2, 5, 8]:
                 for z_idx in range(nz_layers - 1):
                     zb = z_idx / (nz_layers - 1)
                     zt = (z_idx + 1) / (nz_layers - 1)
@@ -495,7 +723,7 @@ def collect_export_geometry(points_nd, tri, ratio, mode, nz_layers):
                         all_triangles.extend(extrude_polygon_solid(quad))
 
         for z_idx in layers:
-            z_val  = 0.0 if mode in [1, 4] else z_idx / (nz_layers - 1)
+            z_val  = 0.0 if mode in [1, 4, 7] else z_idx / (nz_layers - 1)
             groups = {tuple(p): [] for p in points_2d}
 
             for simplex in tri.simplices:
@@ -512,7 +740,7 @@ def collect_export_geometry(points_nd, tri, ratio, mode, nz_layers):
             for key, pts_list in groups.items():
                 if len(pts_list) == 2:
                     p0, p1 = pts_list
-                    if mode in [1, 4]:
+                    if mode in [1, 4, 7]:
                         add_strut(p0, p1)
                     else:
                         zb = z_idx / (nz_layers - 1)
@@ -526,7 +754,7 @@ def collect_export_geometry(points_nd, tri, ratio, mode, nz_layers):
                         pts_arr = np.array(pts_list)
                         hull    = ConvexHull(pts_arr[:, :2])
                         verts   = pts_arr[hull.vertices, :2]
-                        if mode in [1, 4]:
+                        if mode in [1, 4, 7]:
                             ring = order_hub_ring_xy(verts, z_val)
                             v3d  = np.hstack([ring, np.full((len(ring), 1), z_val)])
                             all_triangles.extend(extrude_polygon_solid(v3d))
@@ -543,6 +771,100 @@ def collect_export_geometry(points_nd, tri, ratio, mode, nz_layers):
                                 all_triangles.extend(extrude_polygon_solid(bv))
                     except Exception:
                         pass
+
+    return strut_curves, all_triangles, joint_positions
+
+
+def collect_export_geometry_from_posed_tiles(
+    tiles: list,
+    tile_source: list,
+    dimension: int,
+):
+    """Mirror of ``collect_export_geometry`` that operates on
+    pre-positioned tile vertex arrays instead of a (lattice,
+    triangulation) pair.
+
+    ``tiles[i]`` is the **pose-transformed** (world-frame) vertex array
+    of tile ``i``; the caller is responsible for applying the per-tile
+    pose before calling this function. ``tile_source[i]`` carries the
+    metadata produced by ``collect_kirigami_tiles``: ``type`` plus the
+    type-specific fields used to dispatch geometry construction
+    (``vertex_keys`` for the simplex-derived tiles, used by the strut
+    detector).
+
+    Returns ``(strut_curves, all_triangles, joint_positions)`` in the
+    same format as ``collect_export_geometry`` so the result feeds
+    directly into ``build_export_triangles`` unchanged. Solid triangles
+    per tile come from the same primitives the static export path uses
+    (``extrude_polygon_solid``, ``triangles_for_solid_tetrahedron``,
+    ``triangles_for_convex_solid``); struts are emitted between two
+    pose-transformed corners that came from the same canonical lattice
+    point under exactly two tiles (the boundary case where no hub is
+    built); joint positions are the union of unique pose-transformed
+    tile vertex positions, rounded to 8 decimals.
+    """
+    if len(tiles) != len(tile_source):
+        raise ValueError(
+            f"tiles ({len(tiles)}) and tile_source ({len(tile_source)}) "
+            f"must have the same length"
+        )
+
+    # Forward-compatibility backstop: file-loaded TileSystems lack the
+    # tile-type metadata needed for type dispatch. The check fires before
+    # any geometry work so the failure mode is unambiguous.
+    for src in tile_source:
+        if src.get('type') == 'unknown':
+            raise ValueError(
+                "Pose rendering requires lattice-derived TileSystem; "
+                "file-loaded systems lack tile-type metadata."
+            )
+
+    def _to_3d(arr):
+        a = np.asarray(arr, dtype=float)
+        if dimension == 2 and a.ndim == 2 and a.shape[1] == 2:
+            return np.hstack([a, np.zeros((a.shape[0], 1))])
+        return a
+
+    posed_3d = [_to_3d(t) for t in tiles]
+
+    strut_curves    = []
+    all_triangles   = []
+    joint_positions = set()
+
+    # Solid geometry per tile, dispatched on the tile type.
+    for tile_idx, src in enumerate(tile_source):
+        type_   = src.get('type')
+        verts3d = posed_3d[tile_idx]
+
+        if type_ == 'tri_face' or type_ == 'hub_face':
+            all_triangles.extend(extrude_polygon_solid(verts3d))
+        elif type_ == 'tetrahedron':
+            all_triangles.extend(triangles_for_solid_tetrahedron(verts3d))
+        elif type_ == 'hub_polyhedron':
+            all_triangles.extend(triangles_for_convex_solid(verts3d))
+
+        for v in verts3d:
+            joint_positions.add(tuple(np.round(v, 8)))
+
+    # Strut detection: walk simplex-derived tiles, group their vertices
+    # by canonical lattice-point key (carried in ``vertex_keys`` from
+    # ``collect_kirigami_tiles``). A group of exactly 2 tile vertices
+    # is a strut between those two pose-transformed positions —
+    # the boundary case where no hub was built.
+    groups: dict = {}
+    for tile_idx, src in enumerate(tile_source):
+        if src.get('type') not in ('tri_face', 'tetrahedron'):
+            continue
+        for vert_idx, key in enumerate(src.get('vertex_keys', [])):
+            groups.setdefault(key, []).append((tile_idx, vert_idx))
+
+    for occupants in groups.values():
+        if len(occupants) == 2:
+            (ta, va), (tb, vb) = occupants
+            p0 = posed_3d[ta][va]
+            p1 = posed_3d[tb][vb]
+            if np.linalg.norm(p1 - p0) > 1e-9:
+                strut_curves.append(np.array([p0, p1]))
 
     return strut_curves, all_triangles, joint_positions
 

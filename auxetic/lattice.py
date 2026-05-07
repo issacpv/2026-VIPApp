@@ -48,7 +48,9 @@ from . import export as _export
 
 
 # Modes whose points live in 3D (n×3); everything else is 2D (n×2).
-_3D_MODES = (3, 6)
+# Modes 7, 8, 9 are mesh-import variants of 1, 2, 3 respectively.
+_3D_MODES = (3, 6, 9)
+_DELAUNAY_MODES = (1, 2, 3, 7, 8, 9)  # modes that re-Delaunay on each retriangulation
 
 # Lattice-space centroid that all rigid rotations / flips pivot around.
 _CENTROID = np.array([0.5, 0.5, 0.5])
@@ -59,7 +61,17 @@ class Lattice:
                  ngon_thickness: float | None = None,
                  hub_size_factor: float | None = None,
                  joint_sphere_radius: float | None = None,
-                 strut_radius: float | None = None):
+                 strut_radius: float | None = None,
+                 # M1 generation extensions — every default below is the
+                 # "no change vs. V20" value, so the regression suite
+                 # produces byte-identical output without these kwargs.
+                 density_axis: str = "none",
+                 density_law:  str = "uniform",
+                 density_strength: float = 1.0,
+                 edge_flips=None,
+                 mesh_path: str | None = None,
+                 mesh_vertices: np.ndarray | None = None,
+                 unit_scale_cm: float = 1.0):
         self.mode      = mode
         self.n_points  = n_points
         self.ratio     = ratio
@@ -71,6 +83,57 @@ class Lattice:
         self.hub_size_factor     = (_geom.HUB_SIZE_FACTOR     if hub_size_factor     is None else float(hub_size_factor))
         self.joint_sphere_radius = (_geom.JOINT_SPHERE_RADIUS if joint_sphere_radius is None else float(joint_sphere_radius))
         self.strut_radius        = (_geom.STRUT_RADIUS        if strut_radius        is None else float(strut_radius))
+
+        # ---- M1 generation extensions ------------------------------------
+        # Density gradient — biases random sample distribution along an
+        # axis. Active only for random Delaunay modes (1, 2, 3); grid and
+        # mesh-import modes ignore these knobs.
+        self.density_axis     = str(density_axis)
+        self.density_law      = str(density_law)
+        self.density_strength = float(density_strength)
+
+        # Set of (i, j) edge tuples (i < j) currently flipped from the
+        # canonical Delaunay diagonal. Applied by ``apply_edge_flips``
+        # after each (re)triangulation. 2D-only; ignored for 3D modes.
+        self.edge_flips: set[tuple[int, int]] = set()
+        if edge_flips:
+            for e in edge_flips:
+                a, b = sorted((int(e[0]), int(e[1])))
+                self.edge_flips.add((a, b))
+
+        # Mesh-import state. ``mesh_vertices`` is normalised to [0, 1]^3
+        # by ``Lattice.from_mesh``; ``mesh_path`` is informational.
+        self.mesh_path = mesh_path
+        self.mesh_vertices = (np.asarray(mesh_vertices, dtype=float)
+                              if mesh_vertices is not None else None)
+
+        # Lattice unit -> physical scale. Used by the M2 dynamic
+        # simulator to convert default forces/masses into SI; the
+        # geometry pipeline itself is unit-agnostic.
+        self.unit_scale_cm = float(unit_scale_cm)
+
+        # ---- M2 dynamic-simulator state ---------------------------------
+        # Stored as a plain dict so save/load pickup is straightforward.
+        # Defaults are tuned for STABILITY rather than realism: zero
+        # gravity and modest constraint stiffness so a "Run Dynamic"
+        # click on a fresh lattice doesn't immediately blow up under
+        # explicit Euler. Users opt in to gravity / stiffer constraints
+        # after they've added forces and a ground face.
+        self.dynamics_state: dict = {
+            "forces":              [],     # list of dicts (see preset v4)
+            "ground_face":         None,   # "+x"/"-x"/"+y"/"-y"/"+z"/"-z"
+            "pre_rotation_quat":   None,   # override view_state.rigid_rotation_quat
+            "pre_joint_angle_deg": None,   # override view_state.joint_angle_deg
+            "fixed_tiles":         [],
+            "config": {
+                "dt":                       1.0e-3,
+                "duration":                 1.0,
+                "joint_stiffness":          1.0e2,
+                "joint_damping":            2.0e0,
+                "gravity_cm_per_s2":        [0.0, 0.0, 0.0],
+                "convergence_kinetic_thresh": 1.0e-5,
+            },
+        }
 
         # ---- SPEC §6: rotation + joint state ----------------------------
         # Two distinct concepts per §6.3 — kept in separate fields and
@@ -96,6 +159,64 @@ class Lattice:
         self._joint_positions = None
 
         self.regenerate()
+
+    # ==================================================================
+    # Construction from imported meshes (modes 7, 8, 9)
+    # ==================================================================
+
+    @classmethod
+    def from_mesh(cls, path, *,
+                   dim,
+                   decimate_to: int | None = None,
+                   ratio: float = 0.35,
+                   nz_layers: int = 2,
+                   seed: int | None = None,
+                   ngon_thickness: float | None = None,
+                   hub_size_factor: float | None = None,
+                   joint_sphere_radius: float | None = None,
+                   strut_radius: float | None = None,
+                   unit_scale_cm: float = 1.0) -> "Lattice":
+        """Build a Lattice from an STL or OBJ file's vertices.
+
+        ``dim`` selects the lattice dimensionality (and therefore which
+        of mode 7 / 8 / 9 is used). Accepts ``2`` / ``"2D"``,
+        ``2.5`` / ``"2.5D"``, or ``3`` / ``"3D"``.
+
+        ``decimate_to`` caps the number of vertices used after dedup;
+        ``None`` means keep them all (use with care for large meshes —
+        Delaunay scales poorly).
+        """
+        from . import mesh_io as _mesh_io
+
+        raw = _mesh_io.read_mesh_vertices(str(path))
+        if raw.shape[0] == 0:
+            raise ValueError(f"No vertices found in mesh: {path!r}")
+        if decimate_to is not None and raw.shape[0] > decimate_to:
+            raw = _mesh_io.decimate_uniform(raw, n=int(decimate_to), seed=seed)
+        norm = _mesh_io.normalize_to_unit_cube(raw)
+
+        mode_map = {2: 7, "2D": 7, "2d": 7,
+                    2.5: 8, "2.5D": 8, "2.5d": 8,
+                    3: 9, "3D": 9, "3d": 9}
+        mode = mode_map.get(dim)
+        if mode is None:
+            raise ValueError(
+                f"dim must be 2, 2.5, 3, or '2D'/'2.5D'/'3D'; got {dim!r}")
+
+        return cls(
+            mode=mode,
+            n_points=int(norm.shape[0]),
+            ratio=ratio,
+            nz_layers=nz_layers,
+            seed=seed,
+            ngon_thickness=ngon_thickness,
+            hub_size_factor=hub_size_factor,
+            joint_sphere_radius=joint_sphere_radius,
+            strut_radius=strut_radius,
+            mesh_path=str(path),
+            mesh_vertices=norm,
+            unit_scale_cm=unit_scale_cm,
+        )
 
     # ==================================================================
     # view_state — SPEC §5.1's serializable view block, derived from
@@ -146,11 +267,18 @@ class Lattice:
         self._clear_caches()
 
     def _triangulate(self, points: np.ndarray):
-        if self.mode in (1, 2, 3):
-            return Delaunay(points)
-        if self.tri is not None and self.points is not None and len(points) == len(self.points):
-            return self.tri
-        return Delaunay(points)
+        if self.mode in _DELAUNAY_MODES:
+            tri = Delaunay(points)
+        elif self.tri is not None and self.points is not None and len(points) == len(self.points):
+            # Grid modes (4, 5, 6) keep their canonical symmetric simplices
+            # when the user just edits a point — re-Delaunay would discard
+            # the grid's deliberate diagonal layout.
+            tri = self.tri
+        else:
+            tri = Delaunay(points)
+        if self.edge_flips:
+            tri = _geom.apply_edge_flips(tri, points, self.edge_flips)
+        return tri
 
     # ==================================================================
     # Re-roll / edit / reset
@@ -159,7 +287,23 @@ class Lattice:
     def regenerate(self):
         if self.seed is not None:
             np.random.seed(self.seed)
-        points, tri = _geom.generate_points(self.n_points, self.mode)
+        if self.mode in (7, 8, 9):
+            if self.mesh_vertices is None:
+                raise RuntimeError(
+                    f"mode {self.mode} requires mesh_vertices — "
+                    f"construct via Lattice.from_mesh()."
+                )
+            points, tri = _geom.points_from_mesh_vertices(
+                self.mesh_vertices, self.mode)
+        else:
+            points, tri = _geom.generate_points(
+                self.n_points, self.mode,
+                density_axis=self.density_axis,
+                density_law=self.density_law,
+                density_strength=self.density_strength,
+            )
+        if self.edge_flips:
+            tri = _geom.apply_edge_flips(tri, points, self.edge_flips)
         self._set_points_and_tri(points, tri)
         self.points_original = points.copy()
         return self

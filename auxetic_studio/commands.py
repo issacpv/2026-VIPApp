@@ -69,7 +69,10 @@ class ParameterChangeCommand(QUndoCommand):
     is deterministic and undo restores the prior parameter value
     cleanly."""
 
-    _ALLOWED = ("mode", "n_points", "ratio", "nz_layers")
+    _ALLOWED = ("mode", "n_points", "ratio", "nz_layers",
+                # M1 additions — density gradient and physical scale.
+                "density_axis", "density_law", "density_strength",
+                "unit_scale_cm")
 
     def __init__(self, lattice: Lattice, field: str,
                  old_value: Any, new_value: Any,
@@ -196,6 +199,51 @@ class FlipCommand(QUndoCommand):
 
     def redo(self) -> None: self._apply(self.new_value)
     def undo(self) -> None: self._apply(self.old_value)
+
+
+class FlipEdgeCommand(QUndoCommand):
+    """Toggle a single Delaunay edge in ``lattice.edge_flips``.
+
+    Each invocation flips one (i, j) edge: redo adds it to the set,
+    undo removes it (or vice-versa). After mutating the set the
+    command re-triangulates via ``regenerate_from_points`` so the
+    downstream geometry sees the new diagonal layout.
+
+    M1: 2D only — 3D tetrahedral flips are deferred (see SPEC and
+    plan file). The caller is responsible for filtering the edge
+    against ``flippable_edges``.
+    """
+
+    def __init__(self, lattice: Lattice,
+                 edge: tuple[int, int],
+                 already_flipped: bool,
+                 on_change: Callback = None):
+        super().__init__(f"Flip edge {edge[0]}-{edge[1]}")
+        a, b = sorted((int(edge[0]), int(edge[1])))
+        self.lattice         = lattice
+        self.edge            = (a, b)
+        self.already_flipped = bool(already_flipped)
+        self.on_change       = on_change
+
+    def _set_membership(self, present: bool) -> None:
+        flips = set(self.lattice.edge_flips)
+        if present:
+            flips.add(self.edge)
+        else:
+            flips.discard(self.edge)
+        self.lattice.edge_flips = flips
+        # Re-triangulate from the existing points so the flip is applied.
+        self.lattice.regenerate_from_points(self.lattice.points)
+        if self.on_change is not None:
+            self.on_change()
+
+    def redo(self) -> None:
+        # If the edge was NOT already flipped, redo flips it (adds);
+        # if it WAS flipped, redo unflips (removes).
+        self._set_membership(not self.already_flipped)
+
+    def undo(self) -> None:
+        self._set_membership(self.already_flipped)
 
 
 class JointAngleChangeCommand(QUndoCommand):

@@ -56,7 +56,10 @@ from auxetic import Lattice
 from auxetic import geometry as _geom
 
 
-PRESET_VERSION = 2  # bumped from 1 in Stage 5 — view_state now real
+PRESET_VERSION = 4  # M2 — adds the "dynamics" block (forces, ground
+                     # face, pre-rotation overrides, fixed tiles, dt /
+                     # stiffness config). v3 → v4 migration just fills
+                     # defaults; geometry payload is unchanged.
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +94,46 @@ def _default_shape_params() -> Dict[str, float]:
         "hub_size_factor":     _geom.HUB_SIZE_FACTOR,
         "joint_sphere_radius": _geom.JOINT_SPHERE_RADIUS,
         "strut_radius":        _geom.STRUT_RADIUS,
+    }
+
+
+def _stub_generation() -> Dict[str, Any]:
+    """v3 ``generation`` block defaults — every field set to the value
+    that produces V20-equivalent output. Used both by ``save_preset``
+    when the lattice's M1 fields haven't been touched and by the v2→v3
+    migration when loading older files."""
+    return {
+        "density_axis":     "none",
+        "density_law":      "uniform",
+        "density_strength": 1.0,
+        "edge_flips":       [],
+        "mesh_path":        None,
+        "mesh_vertices":    None,
+        "unit_scale_cm":    1.0,
+    }
+
+
+def _stub_dynamics() -> Dict[str, Any]:
+    """v4 ``dynamics`` block defaults — empty force list, no ground
+    face, no overrides on view_state, default integrator config. v3
+    files migrate to this stub. Defaults match
+    ``Lattice.dynamics_state``'s in-memory defaults: zero gravity and
+    modest constraint stiffness so a default ``Run Dynamic`` doesn't
+    immediately blow up under explicit Euler."""
+    return {
+        "forces":              [],
+        "ground_face":         None,
+        "pre_rotation_quat":   None,
+        "pre_joint_angle_deg": None,
+        "fixed_tiles":         [],
+        "config": {
+            "dt":                         1.0e-3,
+            "duration":                   1.0,
+            "joint_stiffness":            1.0e2,
+            "joint_damping":              2.0e0,
+            "gravity_cm_per_s2":          [0.0, 0.0, 0.0],
+            "convergence_kinetic_thresh": 1.0e-5,
+        },
     }
 
 
@@ -140,6 +183,38 @@ def save_preset(
         "notes":    md["notes"],
     })
 
+    # ---- M1 generation block (v3) ---------------------------------------
+    # Edge flips: serialise as sorted list of [i, j] pairs (JSON has no
+    # set type). Mesh vertices: serialise inline so the preset is
+    # self-contained even if the source file moves; ``mesh_path`` is
+    # informational only.
+    edge_flips_list = sorted(
+        [list(map(int, e)) for e in getattr(lattice, "edge_flips", set())]
+    )
+    mesh_verts = getattr(lattice, "mesh_vertices", None)
+    generation = {
+        "density_axis":     str(getattr(lattice, "density_axis", "none")),
+        "density_law":      str(getattr(lattice, "density_law", "uniform")),
+        "density_strength": float(getattr(lattice, "density_strength", 1.0)),
+        "edge_flips":       edge_flips_list,
+        "mesh_path":        getattr(lattice, "mesh_path", None),
+        "mesh_vertices":    (np.asarray(mesh_verts).tolist()
+                             if mesh_verts is not None else None),
+        "unit_scale_cm":    float(getattr(lattice, "unit_scale_cm", 1.0)),
+    }
+
+    # ---- M2 dynamics block (v4) -----------------------------------------
+    # Lattice.dynamics_state already mirrors the v4 schema 1:1, so just
+    # deep-copy. Missing-or-shaped-wrong dicts get filled with defaults.
+    dynamics_dict = dict(getattr(lattice, "dynamics_state", None) or _stub_dynamics())
+    for k, v in _stub_dynamics().items():
+        dynamics_dict.setdefault(k, v)
+    # Nested config block — fill any missing inner key.
+    cfg = dict(dynamics_dict.get("config") or {})
+    for k, v in _stub_dynamics()["config"].items():
+        cfg.setdefault(k, v)
+    dynamics_dict["config"] = cfg
+
     payload: Dict[str, Any] = {
         "version":   PRESET_VERSION,
         "mode":      int(lattice.mode),
@@ -154,6 +229,8 @@ def save_preset(
             "joint_sphere_radius": float(lattice.joint_sphere_radius),
             "strut_radius":        float(lattice.strut_radius),
         },
+        "generation": generation,
+        "dynamics":   dynamics_dict,
         "view_state": dict(lattice.view_state) if lattice.view_state else _stub_view_state(),
         "metadata":   md,
     }
@@ -205,12 +282,36 @@ def load_preset(path: str) -> Lattice:
         # field the v1 file didn't carry.
         data = _migrate_v1_to_v2(data)
 
+    if int(data.get("version", PRESET_VERSION)) == 2:
+        data = _migrate_v2_to_v3(data)
+
+    if int(data.get("version", PRESET_VERSION)) == 3:
+        data = _migrate_v3_to_v4(data)
+
+    # ---- M1 generation block (v3) ---------------------------------------
+    # Pull these out first so they can be passed to the Lattice
+    # constructor. Mesh-import modes (7, 8, 9) need ``mesh_vertices``
+    # available BEFORE ``__init__`` calls ``regenerate``.
+    gen = dict(data.get("generation") or _stub_generation())
+    mesh_vertices_list = gen.get("mesh_vertices")
+    mesh_vertices = (np.asarray(mesh_vertices_list, dtype=float)
+                     if mesh_vertices_list else None)
+    edge_flips_raw = gen.get("edge_flips") or []
+    edge_flips = {tuple(sorted((int(e[0]), int(e[1])))) for e in edge_flips_raw}
+
     # ---- construct the Lattice with saved scalars -----------------------
     lattice = Lattice(
         mode      = int(data.get("mode", 1)),
         n_points  = int(data.get("n_points", 5)),
         ratio     = float(data.get("ratio", 0.35)),
         nz_layers = int(data.get("nz_layers", 2)),
+        density_axis     = str(gen.get("density_axis",     "none")),
+        density_law      = str(gen.get("density_law",      "uniform")),
+        density_strength = float(gen.get("density_strength", 1.0)),
+        edge_flips       = edge_flips,
+        mesh_path        = gen.get("mesh_path"),
+        mesh_vertices    = mesh_vertices,
+        unit_scale_cm    = float(gen.get("unit_scale_cm", 1.0)),
     )
 
     # ---- install saved points (and freeze them as the new "original") --
@@ -230,6 +331,18 @@ def load_preset(path: str) -> Lattice:
     if "hub_size_factor"     in sp: lattice.hub_size_factor     = float(sp["hub_size_factor"])
     if "joint_sphere_radius" in sp: lattice.joint_sphere_radius = float(sp["joint_sphere_radius"])
     if "strut_radius"        in sp: lattice.strut_radius        = float(sp["strut_radius"])
+
+    # ---- M2 dynamics block (v4) -----------------------------------------
+    dyn = dict(data.get("dynamics") or _stub_dynamics())
+    # Fill any missing top-level keys so the lattice always sees the
+    # full v4 schema even if the on-disk file pre-dated a sub-field.
+    for k, v in _stub_dynamics().items():
+        dyn.setdefault(k, v)
+    inner_cfg = dict(dyn.get("config") or {})
+    for k, v in _stub_dynamics()["config"].items():
+        inner_cfg.setdefault(k, v)
+    dyn["config"] = inner_cfg
+    lattice.dynamics_state = dyn
 
     # ---- view_state + metadata (stored, not yet acted on) ---------------
     lattice.view_state = dict(data.get("view_state") or _stub_view_state())
@@ -292,4 +405,37 @@ def _migrate_v1_to_v2(data: Dict[str, Any]) -> Dict[str, Any]:
     vs.setdefault("joint_angle_deg",     0.0)
     out["view_state"] = vs
 
+    return out
+
+
+def _migrate_v2_to_v3(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Promote a v2 preset to v3: adds the ``generation`` block with
+    behavior-preserving defaults (no density bias, no edge flips, no
+    mesh import, unit scale 1 cm). v2 files load with the same
+    geometry they would in the v2 codebase."""
+    out = dict(data)
+    out["version"] = 3
+    gen = dict(out.get("generation") or {})
+    defaults = _stub_generation()
+    for key, value in defaults.items():
+        gen.setdefault(key, value)
+    out["generation"] = gen
+    return out
+
+
+def _migrate_v3_to_v4(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Promote a v3 preset to v4: adds the ``dynamics`` block with
+    empty defaults (no forces, no ground face, default integrator
+    config). v3 files load with no behaviour change."""
+    out = dict(data)
+    out["version"] = 4
+    dyn = dict(out.get("dynamics") or {})
+    defaults = _stub_dynamics()
+    for key, value in defaults.items():
+        dyn.setdefault(key, value)
+    inner_cfg = dict(dyn.get("config") or {})
+    for k, v in defaults["config"].items():
+        inner_cfg.setdefault(k, v)
+    dyn["config"] = inner_cfg
+    out["dynamics"] = dyn
     return out
